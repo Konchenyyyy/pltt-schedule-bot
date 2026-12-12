@@ -184,6 +184,9 @@ def parse_group_week(client: httpx.Client, url: str) -> dict[int, list[dict[str,
 
             if len(cells) >= 5:
                 lesson, raw_time, subject, room, teacher = cells[:5]
+            elif len(cells) == 4 and re.search(r"\d{1,2}[:.]\d{2}", cells[0]):
+                lesson = last_lesson
+                raw_time, subject, room, teacher = cells
             elif len(cells) == 4:
                 lesson, raw_time, subject, room = cells
                 teacher = ""
@@ -212,36 +215,69 @@ def parse_group_week(client: httpx.Client, url: str) -> dict[int, list[dict[str,
 
     return by_day
 
+def format_meta(item: dict[str, str]) -> str:
+    parts = []
+    if item["teacher"] and item["teacher"] != "-":
+        parts.append(html.escape(item["teacher"]))
+    if item["room"] and item["room"] != "-":
+        room = item["room"]
+        prefix = "🌐" if "онлайн" in room.lower() else "🏫"
+        parts.append(f"{prefix} {html.escape(room)}")
+    return " · ".join(parts)
 
 def format_day(group_name: str, target: date, label: str, items: list[dict[str, str]]) -> str:
-    header = f"<b>{html.escape(group_name)} · {WEEKDAYS[target.weekday()]}, {target:%d.%m.%Y} ({label})</b>"
-    if not items:
-        return f"{header}\n\nПар нет."
+    weekday_name = WEEKDAYS[target.weekday()]
+    suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
+    lines = [f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>"]
 
-    lines = [header]
+    grouped: list[list[dict[str, str]]] = []
     for item in items:
-        num_match = re.search(r"\d+", item["lesson"])
+        if grouped and grouped[-1][0]["lesson"] == item["lesson"] and item["lesson"]:
+            grouped[-1].append(item)
+        else:
+            grouped.append([item])
+
+    lines.append(f"Пар: <b>{len(grouped)}</b>")
+
+    if target.weekday() == 0:
+        lines.append("\n📣 <b>09:00–09:30</b> · Совещание для детей")
+
+    if not grouped:
+        lines.append("\nПар нет.")
+        return "\n".join(lines)
+
+    for slot in grouped:
+        first = slot[0]
+        num_match = re.search(r"\d+", first["lesson"])
         num = int(num_match.group(0)) if num_match else None
-        icon = KEYCAP.get(num, f"#{html.escape(item['lesson'])}" if item["lesson"] else "•")
-        time_part = f" <b>{html.escape(item['time'])}</b>" if item["time"] else ""
-        subj = html.escape(item["subject"])
+        icon = KEYCAP.get(num, f"#{html.escape(first['lesson'])}" if first["lesson"] else "•")
+        time_part = f" <b>{html.escape(first['time'])}</b>" if first["time"] else ""
 
-        meta_parts = []
-        if item["teacher"] and item["teacher"] != "-":
-            meta_parts.append(html.escape(item["teacher"]))
-        if item["room"] and item["room"] != "-":
-            room = item["room"]
-            prefix = "🌐" if "онлайн" in room.lower() else "🏫"
-            meta_parts.append(f"{prefix} {html.escape(room)}")
+        if len(slot) == 1:
+            meta = format_meta(first)
+            block = f"\n{icon}{time_part}\n<b>{html.escape(first['subject'])}</b>"
+            if meta:
+                block += f"\n{meta}"
+            lines.append(block)
+            continue
 
-        block = f"\n{icon}{time_part}\n<b>{subj}</b>"
-        if meta_parts:
-            block += "\n" + " · ".join(meta_parts)
-        lines.append(block)
+        subjects = {x["subject"] for x in slot}
+        block_lines = [f"\n{icon}{time_part}"]
+        if len(subjects) == 1:
+            block_lines.append(f"<b>{html.escape(first['subject'])}</b>")
+        for idx, sub in enumerate(slot, 1):
+            meta = format_meta(sub)
+            head = f"{idx} группа:"
+            if len(subjects) > 1:
+                head += f" <b>{html.escape(sub['subject'])}</b>"
+                if meta:
+                    head += f" — {meta}"
+            elif meta:
+                head += f" {meta}"
+            block_lines.append(head)
+        lines.append("\n".join(block_lines))
 
     return "\n".join(lines)
-
-
 def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
     r = client.post(
         "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
