@@ -1,0 +1,287 @@
+import html
+import os
+import re
+from collections import defaultdict
+from datetime import date, datetime, timedelta
+from urllib.parse import urljoin
+from zoneinfo import ZoneInfo
+
+import httpx
+from bs4 import BeautifulSoup
+
+BASE_URL = "https://pltt.ru"
+SCHEDULE_INDEX = f"{BASE_URL}/ru/students/schedule/"
+
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+OWNER_CHAT_ID = os.environ["OWNER_CHAT_ID"].strip()
+SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+SUPABASE_KEY = os.environ["SUPABASE_KEY"].strip()
+MODE = os.environ.get("MODE", "today").strip().lower()
+SYNC_ONLY = os.environ.get("SYNC_ONLY", "0").strip() == "1"
+
+TZ = ZoneInfo("Europe/Moscow")
+WEEKDAYS = [
+    "Понедельник",
+    "Вторник",
+    "Среда",
+    "Четверг",
+    "Пятница",
+    "Суббота",
+    "Воскресенье",
+]
+KEYCAP = {i: f"{i}\ufe0f\u20e3" for i in range(1, 10)}
+
+
+def sb_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
+    headers = {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+    }
+    if extra:
+        headers.update(extra)
+    return headers
+
+
+def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
+    found: dict[str, dict[str, str]] = {}
+    queue = [SCHEDULE_INDEX]
+    visited: set[str] = set()
+
+    while queue and len(visited) < 15:
+        page_url = queue.pop(0)
+        if page_url in visited:
+            continue
+        visited.add(page_url)
+
+        r = client.get(page_url)
+        r.raise_for_status()
+        soup = BeautifulSoup(r.text, "html.parser")
+
+        for a in soup.select('a[href*="/ru/students/schedule/"]'):
+            href = (a.get("href") or "").strip()
+            full_url = urljoin(BASE_URL, href).split("#")[0].split("?")[0]
+            if not full_url.endswith("/"):
+                full_url += "/"
+            m = re.fullmatch(r"https://pltt\.ru/ru/students/schedule/([^/]+)/", full_url)
+            if not m:
+                continue
+            slug = m.group(1)
+            name = " ".join(a.get_text(" ", strip=True).split())
+            if not name or slug.isdigit():
+                continue
+            found[slug] = {"slug": slug, "name": name, "url": full_url}
+
+        for a in soup.select("a[href]"):
+            href = (a.get("href") or "").strip()
+            if "/ru/students/schedule/" not in href:
+                continue
+            if "PAGEN_" in href or "page=" in href:
+                next_url = urljoin(BASE_URL, href).split("#")[0]
+                if next_url not in visited and next_url not in queue:
+                    queue.append(next_url)
+
+    return sorted(found.values(), key=lambda x: x["name"].lower())
+
+
+def upsert_groups(client: httpx.Client, groups: list[dict[str, str]]) -> None:
+    if not groups:
+        return
+    r = client.post(
+        f"{SUPABASE_URL}/rest/v1/groups?on_conflict=slug",
+        headers=sb_headers({"Prefer": "resolution=merge-duplicates,return=minimal"}),
+        json=groups,
+    )
+    r.raise_for_status()
+
+
+def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
+    r = client.get(
+        f"{SUPABASE_URL}/rest/v1/subscribers",
+        headers=sb_headers(),
+        params={
+            "select": "chat_id,group_slug",
+            "active": "eq.true",
+            "group_slug": "not.is.null",
+        },
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def normalize_time(raw: str) -> str:
+    text = " ".join(raw.split()).replace(".", ":")
+    text = re.sub(r"\s*[-–—]\s*", "–", text)
+    return text
+
+
+def detect_weekday(text: str) -> int | None:
+    low = text.lower()
+    for idx, day_name in enumerate(WEEKDAYS):
+        if day_name.lower() in low:
+            return idx
+    return None
+
+
+def parse_group_week(client: httpx.Client, url: str) -> dict[int, list[dict[str, str]]]:
+    r = client.get(url)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+
+    by_day: dict[int, list[dict[str, str]]] = defaultdict(list)
+
+    for table in soup.find_all("table"):
+        day_idx: int | None = None
+        for prev in table.find_all_previous(["h1", "h2", "h3", "h4", "h5", "div", "p"], limit=8):
+            txt = " ".join(prev.get_text(" ", strip=True).split())
+            if len(txt) <= 40:
+                found_day = detect_weekday(txt)
+                if found_day is not None:
+                    day_idx = found_day
+                    break
+
+        last_lesson = ""
+        last_time = ""
+
+        for tr in table.find_all("tr"):
+            cells = [" ".join(td.get_text(" ", strip=True).split()) for td in tr.find_all(["th", "td"])]
+            if not cells or all(not c for c in cells):
+                continue
+
+            if len(cells) == 1:
+                found_day = detect_weekday(cells[0])
+                if found_day is not None:
+                    day_idx = found_day
+                    last_lesson = ""
+                    last_time = ""
+                continue
+
+            joined = " ".join(cells).lower()
+            if "предмет" in joined and ("пара" in joined or "время" in joined):
+                continue
+
+            if day_idx is None:
+                continue
+
+            if len(cells) >= 5:
+                lesson, raw_time, subject, room, teacher = cells[:5]
+            elif len(cells) == 4:
+                lesson, raw_time, subject, room = cells
+                teacher = ""
+            else:
+                continue
+
+            lesson = lesson or last_lesson
+            time_str = normalize_time(raw_time) if raw_time else last_time
+            if lesson:
+                last_lesson = lesson
+            if time_str:
+                last_time = time_str
+
+            if not subject or subject == "-":
+                continue
+
+            by_day[day_idx].append(
+                {
+                    "lesson": lesson,
+                    "time": time_str,
+                    "subject": subject,
+                    "room": room,
+                    "teacher": teacher,
+                }
+            )
+
+    return by_day
+
+
+def format_day(group_name: str, target: date, label: str, items: list[dict[str, str]]) -> str:
+    header = f"<b>{html.escape(group_name)} · {WEEKDAYS[target.weekday()]}, {target:%d.%m.%Y} ({label})</b>"
+    if not items:
+        return f"{header}\n\nПар нет."
+
+    lines = [header]
+    for item in items:
+        num_match = re.search(r"\d+", item["lesson"])
+        num = int(num_match.group(0)) if num_match else None
+        icon = KEYCAP.get(num, f"#{html.escape(item['lesson'])}" if item["lesson"] else "•")
+        time_part = f" <b>{html.escape(item['time'])}</b>" if item["time"] else ""
+        subj = html.escape(item["subject"])
+
+        meta_parts = []
+        if item["teacher"] and item["teacher"] != "-":
+            meta_parts.append(html.escape(item["teacher"]))
+        if item["room"] and item["room"] != "-":
+            room = item["room"]
+            prefix = "🌐" if "онлайн" in room.lower() else "🏫"
+            meta_parts.append(f"{prefix} {html.escape(room)}")
+
+        block = f"\n{icon}{time_part}\n<b>{subj}</b>"
+        if meta_parts:
+            block += "\n" + " · ".join(meta_parts)
+        lines.append(block)
+
+    return "\n".join(lines)
+
+
+def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
+    r = client.post(
+        f"https://telegram.org{BOT_TOKEN}/sendMessage",
+        json={
+            "chat_id": chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "reply_markup": {"remove_keyboard": True},
+        },
+        timeout=20.0,
+    )
+    r.raise_for_status()
+
+
+def main() -> None:
+    today = datetime.now(TZ).date()
+    target, label = (today + timedelta(days=1), "завтра") if MODE == "tomorrow" else (today, "сегодня")
+
+    with httpx.Client(
+        timeout=25.0,
+        follow_redirects=True,
+        headers={"User-Agent": "Mozilla/5.0 (compatible; PLTTScheduleBot/1.0)"},
+    ) as client:
+        try:
+            groups = fetch_groups(client)
+            upsert_groups(client, groups)
+            if SYNC_ONLY:
+                send_one(client, OWNER_CHAT_ID, f"Синхронизация ОК: найдено групп — <b>{len(groups)}</b>")
+                return
+
+            if target.weekday() >= 5:
+                return
+
+            groups_by_slug = {g["slug"]: g for g in groups}
+            subs = fetch_active_subscribers(client)
+            by_group: dict[str, list[int]] = defaultdict(list)
+            for sub in subs:
+                by_group[sub["group_slug"]].append(sub["chat_id"])
+
+            failed: list[str] = []
+            for slug, chat_ids in by_group.items():
+                group = groups_by_slug.get(slug)
+                if not group:
+                    continue
+                week = parse_group_week(client, group["url"])
+                items = week.get(target.weekday(), [])
+                text = format_day(group["name"], target, label, items)
+                for chat_id in chat_ids:
+                    try:
+                        send_one(client, chat_id, text)
+                    except Exception as e:
+                        failed.append(f"<code>{chat_id}</code>: {html.escape(type(e).__name__)}")
+
+            if failed:
+                send_one(client, OWNER_CHAT_ID, "Не ушло в:\n" + "\n".join(failed))
+        except Exception as e:
+            send_one(client, OWNER_CHAT_ID, f"Ошибка PLTT: {html.escape(type(e).__name__)}: {html.escape(str(e))}")
+            raise
+
+
+if __name__ == "__main__":
+    main()
