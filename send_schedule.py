@@ -346,7 +346,6 @@ def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
             "chat_id": chat_id,
             "text": text,
             "parse_mode": "HTML",
-            "reply_markup": {"remove_keyboard": True},
         },
         timeout=20.0,
     )
