@@ -12,6 +12,7 @@ on:
         options:
           - today
           - tomorrow
+          - monday
       sync_only:
         type: boolean
         default: false
