@@ -139,6 +139,17 @@ def upsert_groups(client: httpx.Client, groups: list[dict[str, str]]) -> None:
     )
     r.raise_for_status()
 
+def upsert_daily_schedules(client: httpx.Client, rows: list[dict[str, str]]) -> None:
+    if not rows:
+        return
+    for i in range(0, len(rows), 100):
+        r = client.post(
+            f"{SUPABASE_URL}/rest/v1/daily_schedules?on_conflict=day,group_key",
+            headers=sb_headers({"Prefer": "resolution=merge-duplicates,return=minimal"}),
+            json=rows[i : i + 100],
+        )
+        r.raise_for_status()
+
 def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     r = client.get(
         f"{SUPABASE_URL}/rest/v1/subscribers",
@@ -164,26 +175,27 @@ def parse_ru_date(text: str) -> date | None:
     except ValueError:
         return None
 
-def find_daily_doc_url(client: httpx.Client, target: date) -> str | None:
+def find_daily_doc_urls(client: httpx.Client, min_day: date) -> dict[date, str]:
     soup = BeautifulSoup(fetch_html(client, DAILY_FILES_URL), "html.parser")
+    found: dict[date, str] = {}
     for a in soup.select("a[href]"):
         href = (a.get("href") or "").strip()
         if not href:
             continue
         parent = a.find_parent(["div", "li", "article", "section", "tr"])
         context = " ".join((parent or a).get_text(" ", strip=True).split())
-        low = context.lower()
-        if "расписание занятий" not in low:
+        if "расписание занятий" not in context.lower():
             continue
-        if parse_ru_date(context) != target:
+        day = parse_ru_date(context)
+        if not day or day < min_day:
             continue
         if re.search(r"\.docx?(\?|$)", href, re.I) or "скачать" in a.get_text(" ", strip=True).lower():
-            return urljoin(BASE_URL, href)
-    return None
+            found[day] = urljoin(BASE_URL, href)
+    return found
 
-def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path) -> Path:
+def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path, tag: str) -> Path:
     ext = ".docx" if ".docx" in src_url.lower() else ".doc"
-    src = workdir / f"schedule{ext}"
+    src = workdir / f"schedule_{tag}{ext}"
     src.write_bytes(data)
     if ext == ".docx":
         return src
@@ -193,7 +205,7 @@ def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path) -> Path:
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
-    return workdir / "schedule.docx"
+    return workdir / f"schedule_{tag}.docx"
 def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     doc = Document(str(docx_path))
     result: dict[str, dict] = {}
@@ -221,7 +233,7 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                 col_keys[c_idx] = key
                 result.setdefault(key, {"meeting": "", "lessons": []})
 
-        for row in grid[header_idx + 1 :]:
+        for offset, row in enumerate(grid[header_idx + 1 :]):
             if len(row) < 3:
                 continue
             slot_raw = row[1] if len(row) > 1 else ""
@@ -242,10 +254,11 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                 continue
             lesson_num = num_match.group(1)
 
+            raw_row = table.rows[header_idx + 1 + offset]
             for c_idx, key in col_keys.items():
                 if c_idx >= len(row):
                     continue
-                cell = table.rows[header_idx + 1 + grid[header_idx + 1 :].index(row)].cells[c_idx]
+                cell = raw_row.cells[c_idx]
                 lines = [" ".join(p.text.split()) for p in cell.paragraphs if p.text.strip()]
                 if not lines:
                     continue
@@ -283,9 +296,9 @@ def split_lesson_lines(lines: list[str]) -> tuple[str, list[str]]:
 
     return subject, groups_meta
 
-def format_missing(group_name: str, target: date, label: str) -> str:
+def format_missing(group_name: str, target: date, label: str = "") -> str:
     weekday_name = WEEKDAYS[target.weekday()]
-    suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
+    suffix = "" if not label or label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
     return (
         f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>\n\n"
         "На выбранную дату расписания пока нет."
@@ -293,7 +306,7 @@ def format_missing(group_name: str, target: date, label: str) -> str:
 
 def format_day(group_name: str, target: date, label: str, entry: dict | None) -> str:
     weekday_name = WEEKDAYS[target.weekday()]
-    suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
+    suffix = "" if not label or label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
     lines = [f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>"]
 
     lessons = entry["lessons"] if entry else []
@@ -353,8 +366,39 @@ def main() -> None:
         try:
             groups = fetch_groups(client)
             upsert_groups(client, groups)
-            if SYNC_ONLY:
-                send_one(client, OWNER_CHAT_ID, f"Синхронизация ОК: найдено групп — <b>{len(groups)}</b>")
+
+            doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
+            parsed_by_day: dict[date, dict[str, dict]] = {}
+            cache_rows: list[dict[str, str]] = []
+
+            if doc_urls:
+                with tempfile.TemporaryDirectory() as tmp:
+                    workdir = Path(tmp)
+                    for day, url in sorted(doc_urls.items()):
+                        raw = fetch_bytes(client, url)
+                        docx_path = doc_bytes_to_docx(raw, url, workdir, day.isoformat())
+                        parsed = parse_doc_tables(docx_path)
+                        parsed_by_day[day] = parsed
+                        for g in groups:
+                            g_key = norm_group(g["name"])
+                            cache_rows.append(
+                                {
+                                    "day": day.isoformat(),
+                                    "group_key": g_key,
+                                    "text": format_day(g["name"], day, "", parsed.get(g_key)),
+                                }
+                            )
+
+            upsert_daily_schedules(client, cache_rows)
+
+            if SYNC_ONLY or MODE == "cache":
+                if SYNC_ONLY:
+                    days_list = ", ".join(d.strftime("%d.%m") for d in sorted(doc_urls)) or "нет"
+                    send_one(
+                        client,
+                        OWNER_CHAT_ID,
+                        f"Синхронизация ОК: групп — <b>{len(groups)}</b>, дней в кэше — {days_list}",
+                    )
                 return
 
             if target.weekday() >= 5:
@@ -365,14 +409,6 @@ def main() -> None:
             if not subs:
                 return
 
-            doc_url = find_daily_doc_url(client, target)
-            parsed_doc: dict[str, dict] = {}
-            if doc_url:
-                with tempfile.TemporaryDirectory() as tmp:
-                    raw = fetch_bytes(client, doc_url)
-                    docx_path = doc_bytes_to_docx(raw, doc_url, Path(tmp))
-                    parsed_doc = parse_doc_tables(docx_path)
-
             by_group: dict[str, list[int]] = defaultdict(list)
             for sub in subs:
                 by_group[sub["group_slug"]].append(sub["chat_id"])
@@ -382,10 +418,10 @@ def main() -> None:
                 group = groups_by_slug.get(slug)
                 if not group:
                     continue
-                if not doc_url:
+                if target not in parsed_by_day:
                     text = format_missing(group["name"], target, label)
                 else:
-                    entry = parsed_doc.get(norm_group(group["name"]))
+                    entry = parsed_by_day[target].get(norm_group(group["name"]))
                     text = format_day(group["name"], target, label, entry)
                 for chat_id in chat_ids:
                     try:
