@@ -225,7 +225,7 @@ def format_day(group_name: str, target: date, label: str, items: list[dict[str, 
 
 def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
     r = client.post(
-        f"https://telegram.org{BOT_TOKEN}/sendMessage",
+                "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
         json={
             "chat_id": chat_id,
             "text": text,
