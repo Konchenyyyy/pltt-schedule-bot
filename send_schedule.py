@@ -240,7 +240,7 @@ def format_day(group_name: str, target: date, label: str, items: list[dict[str, 
     lines.append(f"Пар: <b>{len(grouped)}</b>")
 
     if target.weekday() == 0:
-        lines.append("\n📣 <b>09:00–09:30</b> · Совещание для детей")
+        lines.append("\n📣 <b>09:00–09:30</b> · Совещание для детишек🤡")
 
     if not grouped:
         lines.append("\nПар нет.")
