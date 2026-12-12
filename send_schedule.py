@@ -35,7 +35,6 @@ KEYCAP = {i: f"{i}\ufe0f\u20e3" for i in range(1, 10)}
 def sb_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     headers = {
         "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
     }
     if extra:
