@@ -1,6 +1,7 @@
 import html
 import os
 import re
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from urllib.parse import urljoin
@@ -42,6 +43,31 @@ def sb_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     return headers
 
 
+def fetch_html(client: httpx.Client, url: str) -> str:
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            r = client.get(
+                url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/131.0.0.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "ru-RU,ru;q=0.9",
+                },
+            )
+            r.raise_for_status()
+            time.sleep(0.5)
+            return r.text
+        except httpx.HTTPError as e:
+            last_err = e
+            time.sleep(1.5 * (attempt + 1))
+    assert last_err is not None
+    raise last_err
+
+
 def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
     found: dict[str, dict[str, str]] = {}
     queue = [SCHEDULE_INDEX]
@@ -53,9 +79,7 @@ def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
             continue
         visited.add(page_url)
 
-        r = client.get(page_url)
-        r.raise_for_status()
-        soup = BeautifulSoup(r.text, "html.parser")
+        soup = BeautifulSoup(fetch_html(client, page_url), "html.parser")
 
         for a in soup.select('a[href*="/ru/students/schedule/"]'):
             href = (a.get("href") or "").strip()
@@ -106,9 +130,7 @@ def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     )
     r.raise_for_status()
     return r.json()
-
-
-def normalize_time(raw: str) -> str:
+    def normalize_time(raw: str) -> str:
     text = " ".join(raw.split()).replace(".", ":")
     text = re.sub(r"\s*[-–—]\s*", "–", text)
     return text
@@ -123,10 +145,7 @@ def detect_weekday(text: str) -> int | None:
 
 
 def parse_group_week(client: httpx.Client, url: str) -> dict[int, list[dict[str, str]]]:
-    r = client.get(url)
-    r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
-
+    soup = BeautifulSoup(fetch_html(client, url), "html.parser")
     by_day: dict[int, list[dict[str, str]]] = defaultdict(list)
 
     for table in soup.find_all("table"):
@@ -224,7 +243,7 @@ def format_day(group_name: str, target: date, label: str, items: list[dict[str, 
 
 def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
     r = client.post(
-                "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
+        "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
         json={
             "chat_id": chat_id,
             "text": text,
@@ -240,11 +259,7 @@ def main() -> None:
     today = datetime.now(TZ).date()
     target, label = (today + timedelta(days=1), "завтра") if MODE == "tomorrow" else (today, "сегодня")
 
-    with httpx.Client(
-        timeout=25.0,
-        follow_redirects=True,
-        headers={"User-Agent": "Mozilla/5.0 (compatible; PLTTScheduleBot/1.0)"},
-    ) as client:
+    with httpx.Client(timeout=25.0, follow_redirects=True) as client:
         try:
             groups = fetch_groups(client)
             upsert_groups(client, groups)
