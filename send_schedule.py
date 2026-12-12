@@ -1,17 +1,22 @@
 import html
 import os
 import re
+import subprocess
+import tempfile
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
+from pathlib import Path
 from urllib.parse import urljoin
 from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
+from docx import Document
 
 BASE_URL = "https://pltt.ru"
 SCHEDULE_INDEX = f"{BASE_URL}/ru/students/schedule/"
+DAILY_FILES_URL = f"{BASE_URL}/ru/studentsPtz/schedule/"
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 OWNER_CHAT_ID = os.environ["OWNER_CHAT_ID"].strip()
@@ -30,8 +35,21 @@ WEEKDAYS = [
     "Суббота",
     "Воскресенье",
 ]
+MONTHS = {
+    "января": 1,
+    "февраля": 2,
+    "марта": 3,
+    "апреля": 4,
+    "мая": 5,
+    "июня": 6,
+    "июля": 7,
+    "августа": 8,
+    "сентября": 9,
+    "октября": 10,
+    "ноября": 11,
+    "декабря": 12,
+}
 KEYCAP = {i: f"{i}\ufe0f\u20e3" for i in range(1, 10)}
-
 
 def sb_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
     headers = {
@@ -42,8 +60,7 @@ def sb_headers(extra: dict[str, str] | None = None) -> dict[str, str]:
         headers.update(extra)
     return headers
 
-
-def fetch_html(client: httpx.Client, url: str) -> str:
+def fetch_bytes(client: httpx.Client, url: str) -> bytes:
     last_err: Exception | None = None
     for attempt in range(3):
         try:
@@ -60,13 +77,19 @@ def fetch_html(client: httpx.Client, url: str) -> str:
             )
             r.raise_for_status()
             time.sleep(0.5)
-            return r.text
+            return r.content
         except httpx.HTTPError as e:
             last_err = e
             time.sleep(1.5 * (attempt + 1))
     assert last_err is not None
     raise last_err
 
+def fetch_html(client: httpx.Client, url: str) -> str:
+    return fetch_bytes(client, url).decode("utf-8", errors="replace")
+
+def norm_group(name: str) -> str:
+    cleaned = name.lower().replace("ё", "е")
+    return re.sub(r"[^a-zа-я0-9]", "", cleaned)
 
 def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
     found: dict[str, dict[str, str]] = {}
@@ -106,7 +129,6 @@ def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
 
     return sorted(found.values(), key=lambda x: x["name"].lower())
 
-
 def upsert_groups(client: httpx.Client, groups: list[dict[str, str]]) -> None:
     if not groups:
         return
@@ -116,7 +138,6 @@ def upsert_groups(client: httpx.Client, groups: list[dict[str, str]]) -> None:
         json=groups,
     )
     r.raise_for_status()
-
 
 def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     r = client.get(
@@ -130,154 +151,181 @@ def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     )
     r.raise_for_status()
     return r.json()
-def normalize_time(raw: str) -> str:
-    text = " ".join(raw.split()).replace(".", ":")
-    text = re.sub(r"\s*[-–—]\s*", "–", text)
-    return text
 
+def parse_ru_date(text: str) -> date | None:
+    m = re.search(r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})", text.lower())
+    if not m:
+        return None
+    month = MONTHS.get(m.group(2))
+    if not month:
+        return None
+    try:
+        return date(int(m.group(3)), month, int(m.group(1)))
+    except ValueError:
+        return None
 
-
-def detect_weekday(text: str) -> int | None:
-    low = text.lower()
-    for idx, day_name in enumerate(WEEKDAYS):
-        if day_name.lower() in low:
-            return idx
+def find_daily_doc_url(client: httpx.Client, target: date) -> str | None:
+    soup = BeautifulSoup(fetch_html(client, DAILY_FILES_URL), "html.parser")
+    for a in soup.select("a[href]"):
+        href = (a.get("href") or "").strip()
+        if not href:
+            continue
+        parent = a.find_parent(["div", "li", "article", "section", "tr"])
+        context = " ".join((parent or a).get_text(" ", strip=True).split())
+        low = context.lower()
+        if "расписание занятий" not in low:
+            continue
+        if parse_ru_date(context) != target:
+            continue
+        if re.search(r"\.docx?(\?|$)", href, re.I) or "скачать" in a.get_text(" ", strip=True).lower():
+            return urljoin(BASE_URL, href)
     return None
 
+def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path) -> Path:
+    ext = ".docx" if ".docx" in src_url.lower() else ".doc"
+    src = workdir / f"schedule{ext}"
+    src.write_bytes(data)
+    if ext == ".docx":
+        return src
+    subprocess.run(
+        ["libreoffice", "--headless", "--convert-to", "docx", "--outdir", str(workdir), str(src)],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return workdir / "schedule.docx"
+def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
+    doc = Document(str(docx_path))
+    result: dict[str, dict] = {}
 
-def parse_group_week(client: httpx.Client, url: str) -> dict[int, list[dict[str, str]]]:
-    soup = BeautifulSoup(fetch_html(client, url), "html.parser")
-    by_day: dict[int, list[dict[str, str]]] = defaultdict(list)
+    for table in doc.tables:
+        grid = [[" ".join(cell.text.split()) for cell in row.cells] for row in table.rows]
+        if len(grid) < 2:
+            continue
 
-    for table in soup.find_all("table"):
-        day_idx: int | None = None
-        for prev in table.find_all_previous(["h1", "h2", "h3", "h4", "h5", "div", "p"], limit=8):
-            txt = " ".join(prev.get_text(" ", strip=True).split())
-            if len(txt) <= 40:
-                found_day = detect_weekday(txt)
-                if found_day is not None:
-                    day_idx = found_day
-                    break
+        header_idx = None
+        for r_idx, row in enumerate(grid[:4]):
+            matches = sum(1 for c in row[2:] if re.search(r"[А-ЯЁA-Z]{1,4}-\d", c))
+            if matches >= 2:
+                header_idx = r_idx
+                break
+        if header_idx is None:
+            continue
 
-        last_lesson = ""
-        last_time = ""
+        col_keys: dict[int, str] = {}
+        for c_idx, cell_text in enumerate(grid[header_idx]):
+            if c_idx < 2 or not cell_text:
+                continue
+            key = norm_group(cell_text)
+            if key:
+                col_keys[c_idx] = key
+                result.setdefault(key, {"meeting": "", "lessons": []})
 
-        for tr in table.find_all("tr"):
-            cells = [" ".join(td.get_text(" ", strip=True).split()) for td in tr.find_all(["th", "td"])]
-            if not cells or all(not c for c in cells):
+        for row in grid[header_idx + 1 :]:
+            if len(row) < 3:
+                continue
+            slot_raw = row[1] if len(row) > 1 else ""
+            times = re.findall(r"\d{1,2}[:.]\d{2}", slot_raw)
+            time_str = f"{times[0].replace('.', ':')}–{times[1].replace('.', ':')}" if len(times) >= 2 else ""
+
+            if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
+                for c_idx, key in col_keys.items():
+                    if c_idx >= len(row):
+                        continue
+                    cell_text = row[c_idx]
+                    if cell_text and "подъём флага" not in cell_text.lower() and "классный час" not in cell_text.lower():
+                        result[key]["meeting"] = cell_text
                 continue
 
-            if len(cells) == 1:
-                found_day = detect_weekday(cells[0])
-                if found_day is not None:
-                    day_idx = found_day
-                    last_lesson = ""
-                    last_time = ""
+            num_match = re.match(r"^\s*(\d)", slot_raw)
+            if not num_match:
                 continue
+            lesson_num = num_match.group(1)
 
-            joined = " ".join(cells).lower()
-            if "предмет" in joined and ("пара" in joined or "время" in joined):
-                continue
+            for c_idx, key in col_keys.items():
+                if c_idx >= len(row):
+                    continue
+                cell = table.rows[header_idx + 1 + grid[header_idx + 1 :].index(row)].cells[c_idx]
+                lines = [" ".join(p.text.split()) for p in cell.paragraphs if p.text.strip()]
+                if not lines:
+                    continue
+                lessons = result[key]["lessons"]
+                if lessons and lessons[-1]["lesson"] == lesson_num:
+                    continue
+                lessons.append({"lesson": lesson_num, "time": time_str, "lines": lines})
 
-            if day_idx is None:
-                continue
+    return result
 
-            if len(cells) >= 5:
-                lesson, raw_time, subject, room, teacher = cells[:5]
-            elif len(cells) == 4 and re.search(r"\d{1,2}[:.]\d{2}", cells[0]):
-                lesson = last_lesson
-                raw_time, subject, room, teacher = cells
-            elif len(cells) == 4:
-                lesson, raw_time, subject, room = cells
-                teacher = ""
-            else:
-                continue
+def split_lesson_lines(lines: list[str]) -> tuple[str, list[str]]:
+    teacher_re = re.compile(r"^[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.[А-ЯЁ]\.?")
+    subj_parts: list[str] = []
+    meta_parts: list[str] = []
+    in_meta = False
 
-            lesson = lesson or last_lesson
-            time_str = normalize_time(raw_time) if raw_time else last_time
-            if lesson:
-                last_lesson = lesson
-            if time_str:
-                last_time = time_str
+    for line in lines:
+        if teacher_re.search(line) or "зал" in line.lower():
+            in_meta = True
+        if in_meta:
+            meta_parts.append(line)
+        else:
+            subj_parts.append(line)
 
-            if not subject or subject == "-":
-                continue
+    subject = " ".join(subj_parts).strip()
+    if not subject and meta_parts:
+        subject = meta_parts.pop(0)
 
-            by_day[day_idx].append(
-                {
-                    "lesson": lesson,
-                    "time": time_str,
-                    "subject": subject,
-                    "room": room,
-                    "teacher": teacher,
-                }
-            )
+    groups_meta: list[str] = []
+    for line in meta_parts:
+        if teacher_re.search(line) or not groups_meta:
+            groups_meta.append(line)
+        else:
+            groups_meta[-1] = f"{groups_meta[-1]} {line}"
 
-    return by_day
+    return subject, groups_meta
 
-def format_meta(item: dict[str, str]) -> str:
-    parts = []
-    if item["teacher"] and item["teacher"] != "-":
-        parts.append(html.escape(item["teacher"]))
-    if item["room"] and item["room"] != "-":
-        room = item["room"]
-        prefix = "🌐" if "онлайн" in room.lower() else "🏫"
-        parts.append(f"{prefix} {html.escape(room)}")
-    return " · ".join(parts)
+def format_missing(group_name: str, target: date, label: str) -> str:
+    weekday_name = WEEKDAYS[target.weekday()]
+    suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
+    return (
+        f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>\n\n"
+        "На выбранную дату расписания пока нет."
+    )
 
-def format_day(group_name: str, target: date, label: str, items: list[dict[str, str]]) -> str:
+def format_day(group_name: str, target: date, label: str, entry: dict | None) -> str:
     weekday_name = WEEKDAYS[target.weekday()]
     suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
     lines = [f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>"]
 
-    grouped: list[list[dict[str, str]]] = []
-    for item in items:
-        if grouped and grouped[-1][0]["lesson"] == item["lesson"] and item["lesson"]:
-            grouped[-1].append(item)
-        else:
-            grouped.append([item])
-
-    lines.append(f"Пар: <b>{len(grouped)}</b>")
+    lessons = entry["lessons"] if entry else []
+    meeting = entry["meeting"] if entry else ""
+    lines.append(f"Пар: <b>{len(lessons)}</b>")
 
     if target.weekday() == 0:
-        lines.append("\n📣 <b>09:00–09:30</b> · Совещание для детишек🤡")
+        extra = f" ({html.escape(meeting)})" if meeting else ""
+        lines.append(f"\n📣 <b>09:00–09:30</b> · Совещание для детишек🤡{extra}")
 
-    if not grouped:
+    if not lessons:
         lines.append("\nПар нет.")
         return "\n".join(lines)
 
-    for slot in grouped:
-        first = slot[0]
-        num_match = re.search(r"\d+", first["lesson"])
-        num = int(num_match.group(0)) if num_match else None
-        icon = KEYCAP.get(num, f"#{html.escape(first['lesson'])}" if first["lesson"] else "•")
-        time_part = f" <b>{html.escape(first['time'])}</b>" if first["time"] else ""
+    for item in lessons:
+        num = int(item["lesson"]) if item["lesson"].isdigit() else None
+        icon = KEYCAP.get(num, f"#{html.escape(item['lesson'])}")
+        time_part = f" <b>{html.escape(item['time'])}</b>" if item["time"] else ""
+        subject, groups_meta = split_lesson_lines(item["lines"])
 
-        if len(slot) == 1:
-            meta = format_meta(first)
-            block = f"\n{icon}{time_part}\n<b>{html.escape(first['subject'])}</b>"
-            if meta:
-                block += f"\n{meta}"
-            lines.append(block)
-            continue
-
-        subjects = {x["subject"] for x in slot}
-        block_lines = [f"\n{icon}{time_part}"]
-        if len(subjects) == 1:
-            block_lines.append(f"<b>{html.escape(first['subject'])}</b>")
-        for idx, sub in enumerate(slot, 1):
-            meta = format_meta(sub)
-            head = f"{idx} группа:"
-            if len(subjects) > 1:
-                head += f" <b>{html.escape(sub['subject'])}</b>"
-                if meta:
-                    head += f" — {meta}"
-            elif meta:
-                head += f" {meta}"
-            block_lines.append(head)
-        lines.append("\n".join(block_lines))
+        block = [f"\n{icon}{time_part}"]
+        if subject:
+            block.append(f"<b>{html.escape(subject)}</b>")
+        if len(groups_meta) >= 2:
+            for idx, gm in enumerate(groups_meta, 1):
+                block.append(f"{idx} группа: {html.escape(gm)}")
+        elif len(groups_meta) == 1:
+            block.append(html.escape(groups_meta[0]))
+        lines.append("\n".join(block))
 
     return "\n".join(lines)
+
 def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
     r = client.post(
         "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
@@ -291,7 +339,6 @@ def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
     )
     r.raise_for_status()
 
-
 def main() -> None:
     today = datetime.now(TZ).date()
     if MODE == "tomorrow":
@@ -302,8 +349,7 @@ def main() -> None:
     else:
         target, label = today, "сегодня"
 
-
-    with httpx.Client(timeout=25.0, follow_redirects=True) as client:
+    with httpx.Client(timeout=30.0, follow_redirects=True) as client:
         try:
             groups = fetch_groups(client)
             upsert_groups(client, groups)
@@ -316,6 +362,17 @@ def main() -> None:
 
             groups_by_slug = {g["slug"]: g for g in groups}
             subs = fetch_active_subscribers(client)
+            if not subs:
+                return
+
+            doc_url = find_daily_doc_url(client, target)
+            parsed_doc: dict[str, dict] = {}
+            if doc_url:
+                with tempfile.TemporaryDirectory() as tmp:
+                    raw = fetch_bytes(client, doc_url)
+                    docx_path = doc_bytes_to_docx(raw, doc_url, Path(tmp))
+                    parsed_doc = parse_doc_tables(docx_path)
+
             by_group: dict[str, list[int]] = defaultdict(list)
             for sub in subs:
                 by_group[sub["group_slug"]].append(sub["chat_id"])
@@ -325,9 +382,11 @@ def main() -> None:
                 group = groups_by_slug.get(slug)
                 if not group:
                     continue
-                week = parse_group_week(client, group["url"])
-                items = week.get(target.weekday(), [])
-                text = format_day(group["name"], target, label, items)
+                if not doc_url:
+                    text = format_missing(group["name"], target, label)
+                else:
+                    entry = parsed_doc.get(norm_group(group["name"]))
+                    text = format_day(group["name"], target, label, entry)
                 for chat_id in chat_ids:
                     try:
                         send_one(client, chat_id, text)
@@ -339,7 +398,6 @@ def main() -> None:
         except Exception as e:
             send_one(client, OWNER_CHAT_ID, f"Ошибка PLTT: {html.escape(type(e).__name__)}: {html.escape(str(e))}")
             raise
-
 
 if __name__ == "__main__":
     main()
