@@ -130,10 +130,10 @@ def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     )
     r.raise_for_status()
     return r.json()
-    def normalize_time(raw: str) -> str:
-        text = " ".join(raw.split()).replace(".", ":")
-        text = re.sub(r"\s*[-–—]\s*", "–", text)
-        return text
+def normalize_time(raw: str) -> str:
+    text = " ".join(raw.split()).replace(".", ":")
+    text = re.sub(r"\s*[-–—]\s*", "–", text)
+    return text
 
 
 
