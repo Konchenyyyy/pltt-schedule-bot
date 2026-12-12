@@ -258,7 +258,14 @@ def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
 
 def main() -> None:
     today = datetime.now(TZ).date()
-    target, label = (today + timedelta(days=1), "завтра") if MODE == "tomorrow" else (today, "сегодня")
+    if MODE == "tomorrow":
+        target, label = today + timedelta(days=1), "завтра"
+    elif MODE == "monday":
+        days_ahead = (7 - today.weekday()) % 7 or 7
+        target, label = today + timedelta(days=days_ahead), "понедельник"
+    else:
+        target, label = today, "сегодня"
+
 
     with httpx.Client(timeout=25.0, follow_redirects=True) as client:
         try:
