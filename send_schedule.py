@@ -511,9 +511,12 @@ def main() -> None:
             upsert_rows(client, "groups", "slug", groups)
 
             doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
+            active_days = [d for d in sorted(doc_urls) if d >= today]
+            old_texts = fetch_cached_group_texts(client, active_days)
             parsed_by_day: dict[date, dict[str, dict]] = {}
             group_cache_rows: list[dict[str, str]] = []
             teacher_cache_rows: list[dict[str, str]] = []
+            changed_days_by_group: dict[str, list[date]] = defaultdict(list)
 
             if doc_urls:
                 with tempfile.TemporaryDirectory() as tmp:
@@ -523,19 +526,54 @@ def main() -> None:
                         docx_path = doc_bytes_to_docx(raw, url, workdir, day.isoformat())
                         parsed = parse_doc_tables(docx_path)
                         parsed_by_day[day] = parsed
+                        day_iso = day.isoformat()
                         for g in groups:
                             g_key = norm_key(g["name"])
+                            new_text = format_day(g["name"], day, "", parsed.get(g_key))
+                            if day >= today:
+                                prev_text = old_texts.get((day_iso, g_key))
+                                if prev_text is not None and prev_text != new_text:
+                                    changed_days_by_group[g_key].append(day)
                             group_cache_rows.append(
                                 {
-                                    "day": day.isoformat(),
+                                    "day": day_iso,
                                     "group_key": g_key,
-                                    "text": format_day(g["name"], day, "", parsed.get(g_key)),
+                                    "text": new_text,
                                 }
                             )
                         teacher_cache_rows.extend(extract_teacher_rows(day, parsed))
 
             upsert_rows(client, "daily_schedules", "day,group_key", group_cache_rows)
             upsert_rows(client, "teacher_schedules", "day,teacher_key", teacher_cache_rows)
+
+            if SYNC_ONLY:
+                days_list = ", ".join(d.strftime("%d.%m") for d in sorted(doc_urls)) or "нет"
+                send_one(
+                    client,
+                    OWNER_CHAT_ID,
+                    f"Синхронизация ОК: групп — <b>{len(groups)}</b>, дней в кэше — {days_list}",
+                )
+                return
+
+            subs = fetch_active_subscribers(client)
+            if not subs:
+                return
+
+            if changed_days_by_group:
+                groups_by_slug = {g["slug"]: g for g in groups}
+                markup = {"inline_keyboard": [[{"text": "Посмотреть расписание", "callback_data": "days"}]]}
+                change_messages: list[tuple[int, str, dict | None]] = []
+                for sub in subs:
+                    group = groups_by_slug.get(sub["group_slug"])
+                    if not group:
+                        continue
+                    c_days = changed_days_by_group.get(norm_key(group["name"]))
+                    if not c_days:
+                        continue
+                    days_human = ", ".join(f"{WEEKDAYS[d.weekday()]} ({d:%d.%m})" for d in c_days)
+                    notice = f"Обновили расписание: <b>{days_human}</b>."
+                    change_messages.append((sub["chat_id"], notice, markup))
+                broadcast_many(client, change_messages)
 
             if SYNC_ONLY:
                 days_list = ", ".join(d.strftime("%d.%m") for d in sorted(doc_urls)) or "нет"
