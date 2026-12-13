@@ -140,7 +140,7 @@ def upsert_rows(client: httpx.Client, table: str, on_conflict: str, rows: list[d
         )
         r.raise_for_status()
 
-def cleanup_old_cache(client: httpx.Client, cutoff_iso: str) -> None:
+def cleanup_old_cache(client: httpx.Client, cutoff_iso: str, logs_cutoff_iso: str) -> None:
     for table in ("daily_schedules", "teacher_schedules", "notified_days"):
         r = client.delete(
             f"{SUPABASE_URL}/rest/v1/{table}",
@@ -148,6 +148,12 @@ def cleanup_old_cache(client: httpx.Client, cutoff_iso: str) -> None:
             params={"day": f"lt.{cutoff_iso}"},
         )
         r.raise_for_status()
+    r = client.delete(
+        f"{SUPABASE_URL}/rest/v1/group_logs",
+        headers=sb_headers({"Prefer": "return=minimal"}),
+        params={"created_at": f"lt.{logs_cutoff_iso}"},
+    )
+    r.raise_for_status()
 
 def fetch_notified_days(client: httpx.Client) -> set[str]:
     r = client.get(
@@ -506,9 +512,11 @@ def main() -> None:
 
     with httpx.Client(timeout=30.0, follow_redirects=True) as client:
         try:
-            cleanup_old_cache(client, (today - timedelta(days=7)).isoformat())
-            groups = fetch_groups(client)
-            upsert_rows(client, "groups", "slug", groups)
+            cleanup_old_cache(
+                client,
+                (today - timedelta(days=7)).isoformat(),
+                (today - timedelta(days=30)).isoformat(),
+            )
 
             doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
             active_days = [d for d in sorted(doc_urls) if d >= today]
