@@ -157,7 +157,31 @@ def fetch_notified_days(client: httpx.Client) -> set[str]:
     )
     r.raise_for_status()
     return {row["day"] for row in r.json()}
-
+def fetch_cached_group_texts(client: httpx.Client, days: list[date]) -> dict[tuple[str, str], str]:
+    if not days:
+        return {}
+    in_days = ",".join(d.isoformat() for d in days)
+    cached: dict[tuple[str, str], str] = {}
+    step = 1000
+    start = 0
+    while True:
+        r = client.get(
+            f"{SUPABASE_URL}/rest/v1/daily_schedules",
+            headers=sb_headers({"Range": f"{start}-{start + step - 1}"}),
+            params={
+                "select": "day,group_key,text",
+                "day": f"in.({in_days})",
+                "order": "day.asc,group_key.asc",
+            },
+        )
+        r.raise_for_status()
+        batch = r.json()
+        for row in batch:
+            cached[(row["day"], row["group_key"])] = row["text"]
+        if len(batch) < step:
+            break
+        start += step
+    return cached
 def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     rows: list[dict] = []
     step = 1000
