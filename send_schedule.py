@@ -87,7 +87,7 @@ def fetch_bytes(client: httpx.Client, url: str) -> bytes:
 def fetch_html(client: httpx.Client, url: str) -> str:
     return fetch_bytes(client, url).decode("utf-8", errors="replace")
 
-def norm_group(name: str) -> str:
+def norm_key(name: str) -> str:
     cleaned = name.lower().replace("ё", "е")
     return re.sub(r"[^a-zа-я0-9]", "", cleaned)
 
@@ -129,26 +129,34 @@ def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
 
     return sorted(found.values(), key=lambda x: x["name"].lower())
 
-def upsert_groups(client: httpx.Client, groups: list[dict[str, str]]) -> None:
-    if not groups:
-        return
-    r = client.post(
-        f"{SUPABASE_URL}/rest/v1/groups?on_conflict=slug",
-        headers=sb_headers({"Prefer": "resolution=merge-duplicates,return=minimal"}),
-        json=groups,
-    )
-    r.raise_for_status()
-
-def upsert_daily_schedules(client: httpx.Client, rows: list[dict[str, str]]) -> None:
+def upsert_rows(client: httpx.Client, table: str, on_conflict: str, rows: list[dict]) -> None:
     if not rows:
         return
     for i in range(0, len(rows), 100):
         r = client.post(
-            f"{SUPABASE_URL}/rest/v1/daily_schedules?on_conflict=day,group_key",
+            f"{SUPABASE_URL}/rest/v1/{table}?on_conflict={on_conflict}",
             headers=sb_headers({"Prefer": "resolution=merge-duplicates,return=minimal"}),
             json=rows[i : i + 100],
         )
         r.raise_for_status()
+
+def cleanup_old_cache(client: httpx.Client, cutoff_iso: str) -> None:
+    for table in ("daily_schedules", "teacher_schedules", "notified_days"):
+        r = client.delete(
+            f"{SUPABASE_URL}/rest/v1/{table}",
+            headers=sb_headers({"Prefer": "return=minimal"}),
+            params={"day": f"lt.{cutoff_iso}"},
+        )
+        r.raise_for_status()
+
+def fetch_notified_days(client: httpx.Client) -> set[str]:
+    r = client.get(
+        f"{SUPABASE_URL}/rest/v1/notified_days",
+        headers=sb_headers(),
+        params={"select": "day"},
+    )
+    r.raise_for_status()
+    return {row["day"] for row in r.json()}
 
 def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     r = client.get(
@@ -163,6 +171,17 @@ def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
     r.raise_for_status()
     return r.json()
 
+def deactivate_subscribers(client: httpx.Client, chat_ids: list[int]) -> None:
+    if not chat_ids:
+        return
+    ids_list = ",".join(str(x) for x in chat_ids)
+    r = client.patch(
+        f"{SUPABASE_URL}/rest/v1/subscribers",
+        headers=sb_headers({"Prefer": "return=minimal"}),
+        params={"chat_id": f"in.({ids_list})"},
+        json={"active": False},
+    )
+    r.raise_for_status()
 def parse_ru_date(text: str) -> date | None:
     m = re.search(r"(\d{1,2})\s+([а-яё]+)\s+(\d{4})", text.lower())
     if not m:
@@ -206,6 +225,7 @@ def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path, tag: str) -> Pat
         stderr=subprocess.DEVNULL,
     )
     return workdir / f"schedule_{tag}.docx"
+
 def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     doc = Document(str(docx_path))
     result: dict[str, dict] = {}
@@ -224,14 +244,14 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
         if header_idx is None:
             continue
 
-        col_keys: dict[int, str] = {}
+        col_info: dict[int, tuple[str, str]] = {}
         for c_idx, cell_text in enumerate(grid[header_idx]):
             if c_idx < 2 or not cell_text:
                 continue
-            key = norm_group(cell_text)
+            key = norm_key(cell_text)
             if key:
-                col_keys[c_idx] = key
-                result.setdefault(key, {"meeting": "", "lessons": []})
+                col_info[c_idx] = (key, cell_text)
+                result.setdefault(key, {"group_name": cell_text, "meeting": "", "lessons": []})
 
         for offset, row in enumerate(grid[header_idx + 1 :]):
             if len(row) < 3:
@@ -241,7 +261,7 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             time_str = f"{times[0].replace('.', ':')}–{times[1].replace('.', ':')}" if len(times) >= 2 else ""
 
             if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
-                for c_idx, key in col_keys.items():
+                for c_idx, (key, _) in col_info.items():
                     if c_idx >= len(row):
                         continue
                     cell_text = row[c_idx]
@@ -255,7 +275,7 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             lesson_num = num_match.group(1)
 
             raw_row = table.rows[header_idx + 1 + offset]
-            for c_idx, key in col_keys.items():
+            for c_idx, (key, _) in col_info.items():
                 if c_idx >= len(row):
                     continue
                 cell = raw_row.cells[c_idx]
@@ -295,6 +315,60 @@ def split_lesson_lines(lines: list[str]) -> tuple[str, list[str]]:
             groups_meta[-1] = f"{groups_meta[-1]} {line}"
 
     return subject, groups_meta
+def extract_teacher_rows(day: date, parsed: dict[str, dict]) -> list[dict[str, str]]:
+    teacher_re = re.compile(r"([А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.[А-ЯЁ]\.?)")
+    by_teacher: dict[str, dict] = {}
+
+    for entry in parsed.values():
+        g_name = entry.get("group_name", "")
+        for item in entry.get("lessons", []):
+            subject, groups_meta = split_lesson_lines(item["lines"])
+            for gm in groups_meta:
+                m = teacher_re.search(gm)
+                if not m:
+                    continue
+                t_name = re.sub(r"\s+", " ", m.group(1)).strip()
+                if not t_name.endswith("."):
+                    t_name += "."
+                t_key = norm_key(t_name)
+                room = gm.replace(m.group(1), "").strip(" ,.-")
+                bucket = by_teacher.setdefault(t_key, {"name": t_name, "slots": []})
+                bucket["slots"].append(
+                    {
+                        "lesson": item["lesson"],
+                        "time": item["time"],
+                        "subject": subject,
+                        "group": g_name,
+                        "room": room,
+                    }
+                )
+
+    rows: list[dict[str, str]] = []
+    weekday_name = WEEKDAYS[day.weekday()]
+    for t_key, info in by_teacher.items():
+        slots = sorted(info["slots"], key=lambda s: (int(s["lesson"]) if s["lesson"].isdigit() else 99, s["group"]))
+        lines = [f"<b>{html.escape(info['name'])} · {weekday_name}, {day:%d.%m.%Y}</b>"]
+        for s in slots:
+            num = int(s["lesson"]) if s["lesson"].isdigit() else None
+            icon = KEYCAP.get(num, f"#{html.escape(s['lesson'])}")
+            time_part = f" <b>{html.escape(s['time'])}</b>" if s["time"] else ""
+            meta = [f"👥 {html.escape(s['group'])}"]
+            if s["room"]:
+                meta.append(f"🏫 {html.escape(s['room'])}")
+            block = [f"\n{icon}{time_part}"]
+            if s["subject"]:
+                block.append(f"<b>{html.escape(s['subject'])}</b>")
+            block.append(" · ".join(meta))
+            lines.append("\n".join(block))
+        rows.append(
+            {
+                "day": day.isoformat(),
+                "teacher_key": t_key,
+                "teacher_name": info["name"],
+                "text": "\n".join(lines),
+            }
+        )
+    return rows
 
 def format_missing(group_name: str, target: date, label: str = "") -> str:
     weekday_name = WEEKDAYS[target.weekday()]
@@ -306,7 +380,7 @@ def format_missing(group_name: str, target: date, label: str = "") -> str:
 
 def format_day(group_name: str, target: date, label: str, entry: dict | None) -> str:
     weekday_name = WEEKDAYS[target.weekday()]
-    suffix = "" if not label or label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
+    suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
     lines = [f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>"]
 
     lessons = entry["lessons"] if entry else []
@@ -339,17 +413,38 @@ def format_day(group_name: str, target: date, label: str, entry: dict | None) ->
 
     return "\n".join(lines)
 
-def send_one(client: httpx.Client, chat_id: str | int, text: str) -> None:
+def send_one(client: httpx.Client, chat_id: str | int, text: str, reply_markup: dict | None = None) -> None:
+    payload: dict = {
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     r = client.post(
         "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
-        json={
-            "chat_id": chat_id,
-            "text": text,
-            "parse_mode": "HTML",
-        },
+        json=payload,
         timeout=20.0,
     )
     r.raise_for_status()
+
+def broadcast_many(client: httpx.Client, messages: list[tuple[int, str, dict | None]]) -> None:
+    blocked: list[int] = []
+    failed: list[str] = []
+    for chat_id, text, markup in messages:
+        try:
+            send_one(client, chat_id, text, markup)
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code == 403:
+                blocked.append(chat_id)
+            else:
+                failed.append(f"<code>{chat_id}</code>: HTTP {e.response.status_code}")
+        except Exception as e:
+            failed.append(f"<code>{chat_id}</code>: {html.escape(type(e).__name__)}")
+
+    deactivate_subscribers(client, blocked)
+    if failed:
+        send_one(client, OWNER_CHAT_ID, "Не ушло в:\n" + "\n".join(failed))
 
 def main() -> None:
     today = datetime.now(TZ).date()
@@ -363,12 +458,14 @@ def main() -> None:
 
     with httpx.Client(timeout=30.0, follow_redirects=True) as client:
         try:
+            cleanup_old_cache(client, (today - timedelta(days=7)).isoformat())
             groups = fetch_groups(client)
-            upsert_groups(client, groups)
+            upsert_rows(client, "groups", "slug", groups)
 
             doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
             parsed_by_day: dict[date, dict[str, dict]] = {}
-            cache_rows: list[dict[str, str]] = []
+            group_cache_rows: list[dict[str, str]] = []
+            teacher_cache_rows: list[dict[str, str]] = []
 
             if doc_urls:
                 with tempfile.TemporaryDirectory() as tmp:
@@ -379,40 +476,53 @@ def main() -> None:
                         parsed = parse_doc_tables(docx_path)
                         parsed_by_day[day] = parsed
                         for g in groups:
-                            g_key = norm_group(g["name"])
-                            cache_rows.append(
+                            g_key = norm_key(g["name"])
+                            group_cache_rows.append(
                                 {
                                     "day": day.isoformat(),
                                     "group_key": g_key,
                                     "text": format_day(g["name"], day, "", parsed.get(g_key)),
                                 }
                             )
+                        teacher_cache_rows.extend(extract_teacher_rows(day, parsed))
 
-            upsert_daily_schedules(client, cache_rows)
+            upsert_rows(client, "daily_schedules", "day,group_key", group_cache_rows)
+            upsert_rows(client, "teacher_schedules", "day,teacher_key", teacher_cache_rows)
 
-            if SYNC_ONLY or MODE == "cache":
-                if SYNC_ONLY:
-                    days_list = ", ".join(d.strftime("%d.%m") for d in sorted(doc_urls)) or "нет"
-                    send_one(
-                        client,
-                        OWNER_CHAT_ID,
-                        f"Синхронизация ОК: групп — <b>{len(groups)}</b>, дней в кэше — {days_list}",
-                    )
+            if SYNC_ONLY:
+                days_list = ", ".join(d.strftime("%d.%m") for d in sorted(doc_urls)) or "нет"
+                send_one(
+                    client,
+                    OWNER_CHAT_ID,
+                    f"Синхронизация ОК: групп — <b>{len(groups)}</b>, дней в кэше — {days_list}",
+                )
+                return
+
+            subs = fetch_active_subscribers(client)
+            if not subs:
+                return
+
+            if MODE == "cache":
+                already = fetch_notified_days(client)
+                fresh_days = [d for d in sorted(doc_urls) if d >= today and d.isoformat() not in already]
+                if not fresh_days:
+                    return
+                days_human = ", ".join(f"{WEEKDAYS[d.weekday()]} ({d:%d.%m})" for d in fresh_days)
+                notice = f"Выложили новое расписание: <b>{days_human}</b>."
+                markup = {"inline_keyboard": [[{"text": "Посмотреть расписание", "callback_data": "days"}]]}
+                broadcast_many(client, [(s["chat_id"], notice, markup) for s in subs])
+                upsert_rows(client, "notified_days", "day", [{"day": d.isoformat()} for d in fresh_days])
                 return
 
             if target.weekday() >= 5:
                 return
 
             groups_by_slug = {g["slug"]: g for g in groups}
-            subs = fetch_active_subscribers(client)
-            if not subs:
-                return
-
             by_group: dict[str, list[int]] = defaultdict(list)
             for sub in subs:
                 by_group[sub["group_slug"]].append(sub["chat_id"])
 
-            failed: list[str] = []
+            messages: list[tuple[int, str, dict | None]] = []
             for slug, chat_ids in by_group.items():
                 group = groups_by_slug.get(slug)
                 if not group:
@@ -420,16 +530,14 @@ def main() -> None:
                 if target not in parsed_by_day:
                     text = format_missing(group["name"], target, label)
                 else:
-                    entry = parsed_by_day[target].get(norm_group(group["name"]))
+                    entry = parsed_by_day[target].get(norm_key(group["name"]))
                     text = format_day(group["name"], target, label, entry)
                 for chat_id in chat_ids:
-                    try:
-                        send_one(client, chat_id, text)
-                    except Exception as e:
-                        failed.append(f"<code>{chat_id}</code>: {html.escape(type(e).__name__)}")
+                    messages.append((chat_id, text, None))
 
-            if failed:
-                send_one(client, OWNER_CHAT_ID, "Не ушло в:\n" + "\n".join(failed))
+            broadcast_many(client, messages)
+            if target in parsed_by_day:
+                upsert_rows(client, "notified_days", "day", [{"day": target.isoformat()}])
         except Exception as e:
             send_one(client, OWNER_CHAT_ID, f"Ошибка PLTT: {html.escape(type(e).__name__)}: {html.escape(str(e))}")
             raise
