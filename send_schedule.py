@@ -159,17 +159,27 @@ def fetch_notified_days(client: httpx.Client) -> set[str]:
     return {row["day"] for row in r.json()}
 
 def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
-    r = client.get(
-        f"{SUPABASE_URL}/rest/v1/subscribers",
-        headers=sb_headers(),
-        params={
-            "select": "chat_id,group_slug",
-            "active": "eq.true",
-            "group_slug": "not.is.null",
-        },
-    )
-    r.raise_for_status()
-    return r.json()
+    rows: list[dict] = []
+    step = 1000
+    start = 0
+    while True:
+        r = client.get(
+            f"{SUPABASE_URL}/rest/v1/subscribers",
+            headers=sb_headers({"Range": f"{start}-{start + step - 1}"}),
+            params={
+                "select": "chat_id,group_slug",
+                "active": "eq.true",
+                "group_slug": "not.is.null",
+                "order": "chat_id.asc",
+            },
+        )
+        r.raise_for_status()
+        batch = r.json()
+        rows.extend(batch)
+        if len(batch) < step:
+            break
+        start += step
+    return rows
 
 def deactivate_subscribers(client: httpx.Client, chat_ids: list[int]) -> None:
     if not chat_ids:
