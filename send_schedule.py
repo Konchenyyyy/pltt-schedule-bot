@@ -413,14 +413,28 @@ def format_day(group_name: str, target: date, label: str, entry: dict | None) ->
 
     return "\n".join(lines)
 
+def get_main_keyboard(chat_id: str | int) -> dict:
+    rows = [
+        [{"text": "📅 Расписание"}, {"text": "👨‍🏫 Преподаватель"}],
+        [{"text": "👥 Группа"}, {"text": "🔕 Рассылка"}],
+    ]
+    if str(chat_id) == str(OWNER_CHAT_ID).strip():
+        rows.append([{"text": "❓ Помощь"}, {"text": "📊 Статистика"}, {"text": "📜 Логи"}])
+    else:
+        rows.append([{"text": "❓ Помощь"}])
+    return {
+        "keyboard": rows,
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
+
 def send_one(client: httpx.Client, chat_id: str | int, text: str, reply_markup: dict | None = None) -> None:
     payload: dict = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "HTML",
+        "reply_markup": reply_markup or get_main_keyboard(chat_id),
     }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
     r = client.post(
         "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
         json=payload,
