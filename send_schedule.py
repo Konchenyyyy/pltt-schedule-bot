@@ -459,7 +459,7 @@ def get_main_keyboard(chat_id: str | int) -> dict:
         [{"text": "👥 Группа"}, {"text": "🔕 Рассылка"}],
     ]
     if str(chat_id) == str(OWNER_CHAT_ID).strip():
-        rows.append([{"text": "❓ Помощь"}, {"text": "📊 Статистика"}, {"text": "📜 Логи"}])
+        rows.append([{"text": "❓ Помощь"}, {"text": "🛠 Админ"}])
     else:
         rows.append([{"text": "❓ Помощь"}])
     return {
