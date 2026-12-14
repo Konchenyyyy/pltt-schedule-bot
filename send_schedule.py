@@ -722,18 +722,18 @@ def main() -> None:
                     new_text = format_day(g["name"], day, "", parsed.get(g_key))
 
 
-                            if day >= today:
-                                prev_text = old_texts.get((day_iso, g_key))
-                                if prev_text is not None and prev_text != new_text:
-                                    changed_days_by_group[g_key].append(day)
-                            group_cache_rows.append(
-                                {
-                                    "day": day_iso,
-                                    "group_key": g_key,
-                                    "text": new_text,
-                                }
-                            )
-                        teacher_cache_rows.extend(extract_teacher_rows(day, parsed))
+                    if day >= today:
+                    prev_text = old_texts.get((day_iso, g_key))
+                    if prev_text is not None and prev_text != new_text:
+                        changed_days_by_group[g_key].append(day)
+                    group_cache_rows.append(
+                        {
+                            "day": day_iso,
+                            "group_key": g_key,
+                            "text": new_text,
+                        }
+                    )
+                teacher_cache_rows.extend(extract_teacher_rows(day, parsed))
 
             upsert_rows(client, "daily_schedules", "day,group_key", group_cache_rows)
             upsert_rows(client, "teacher_schedules", "day,teacher_key", teacher_cache_rows)
