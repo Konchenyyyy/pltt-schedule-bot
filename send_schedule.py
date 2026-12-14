@@ -343,48 +343,45 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
 
     for table in doc.tables:
         rows_spans = [row_spans(r) for r in table.rows]
-        grid = [[" ".join(c.text.split()) for _, _, c in r] for r in rows_spans]
-        if len(grid) < 2:
-            continue
-
-        header_idx = None
-        for r_idx, row in enumerate(grid[:4]):
-            matches = sum(1 for c in row if re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", c))
-            if matches >= 2:
-                header_idx = r_idx
-                break
-        if header_idx is None:
+        if len(rows_spans) < 2:
             continue
 
         col_info: list[tuple[int, int, list[tuple[str, str]]]] = []
-        for x0, x1, cell in rows_spans[header_idx]:
-            cell_text = " ".join(cell.text.split())
-            if not cell_text or not re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", cell_text):
-                continue
-            keys_for_col: list[tuple[str, str]] = []
-            main_k = norm_key(cell_text)
-            if main_k:
-                keys_for_col.append((main_k, cell_text))
-            m_pref = re.match(r"^\s*([А-ЯЁA-Z]{1,4})", cell_text, re.I)
-            if m_pref:
-                pref = m_pref.group(1)
-                for part in re.split(r"[,/\s]+", cell_text):
-                    part_clean = part.strip("-–—")
-                    if not part_clean or part_clean.lower() == pref.lower():
-                        continue
-                    if not re.match(r"^[А-ЯЁA-Z]{1,4}", part_clean, re.I):
-                        part_clean = f"{pref}-{part_clean}"
-                    pk = norm_key(part_clean)
-                    if pk and not any(x[0] == pk for x in keys_for_col):
-                        keys_for_col.append((pk, part_clean))
-            if keys_for_col:
-                col_info.append((x0, x1, keys_for_col))
-                for k_item, k_name in keys_for_col:
-                    result.setdefault(k_item, {"group_name": k_name, "meeting": "", "lessons": []})
 
-        for r_spans in rows_spans[header_idx + 1 :]:
-            if len(r_spans) < 2:
+        for r_spans in rows_spans:
+            texts = [" ".join(c.text.split()) for _, _, c in r_spans]
+            matches = sum(1 for c in texts if re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", c))
+            if matches >= 2:
+                col_info = []
+                for x0, x1, cell in r_spans:
+                    cell_text = " ".join(cell.text.split())
+                    if not cell_text or not re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", cell_text):
+                        continue
+                    keys_for_col: list[tuple[str, str]] = []
+                    main_k = norm_key(cell_text)
+                    if main_k:
+                        keys_for_col.append((main_k, cell_text))
+                    m_pref = re.match(r"^\s*([А-ЯЁA-Z]{1,4})", cell_text, re.I)
+                    if m_pref:
+                        pref = m_pref.group(1)
+                        for part in re.split(r"[,/\s]+", cell_text):
+                            part_clean = part.strip("-–—")
+                            if not part_clean or part_clean.lower() == pref.lower():
+                                continue
+                            if not re.match(r"^[А-ЯЁA-Z]{1,4}", part_clean, re.I):
+                                part_clean = f"{pref}-{part_clean}"
+                            pk = norm_key(part_clean)
+                            if pk and not any(x[0] == pk for x in keys_for_col):
+                                keys_for_col.append((pk, part_clean))
+                    if keys_for_col:
+                        col_info.append((x0, x1, keys_for_col))
+                        for k_item, k_name in keys_for_col:
+                            result.setdefault(k_item, {"group_name": k_name, "meeting": "", "lessons": []})
                 continue
+
+            if not col_info or len(r_spans) < 2:
+                continue
+
             slot_raw = ""
             for _, _, c in r_spans[:3]:
                 txt = " ".join(c.text.split())
