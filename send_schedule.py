@@ -418,18 +418,50 @@ def format_missing(group_name: str, target: date, label: str = "") -> str:
         "На выбранную дату расписания пока нет."
     )
 
+def is_morning_class_hour(item: dict) -> bool:
+    t = re.sub(r"\s+", "", item.get("time", ""))
+    joined = " ".join(item.get("lines") or []).lower()
+    if t.startswith(("9:00", "09:00", "9.00", "09.00")):
+        return True
+    return any(
+        kw in joined
+        for kw in ("классный час", "подъём флага", "подъем флага", "разговоры о важном")
+    )
+
+
 def format_day(group_name: str, target: date, label: str, entry: dict | None) -> str:
     weekday_name = WEEKDAYS[target.weekday()]
     suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
-    lines = [f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>"]
+    lines = [f"<b>{html.escape(group_name)}</b> · {weekday_name}, {target:%d.%m.%Y}{suffix}"]
 
-    lessons = entry["lessons"] if entry else []
+    raw_lessons = entry["lessons"] if entry else []
     meeting = entry["meeting"] if entry else ""
+
+    class_hour_item = None
+    lessons: list[dict] = []
+    for item in raw_lessons:
+        if target.weekday() == 0 and class_hour_item is None and is_morning_class_hour(item):
+            class_hour_item = item
+        else:
+            lessons.append(item)
+
     lines.append(f"Пар: <b>{len(lessons)}</b>")
 
     if target.weekday() == 0:
-        extra = f" ({html.escape(meeting)})" if meeting else ""
-        lines.append(f"\n📣 <b>09:00–09:30</b> · Совещание для детишек🤡{extra}")
+        if class_hour_item is not None:
+            t_str = html.escape(class_hour_item.get("time") or "09:00–09:25")
+            subj, meta_lines = split_lesson_lines(class_hour_item.get("lines") or [])
+            title = html.escape(subj) if subj else "Классный час"
+            extra_parts = list(meta_lines)
+            if meeting and meeting not in extra_parts:
+                extra_parts.append(meeting)
+            extra = f" ({html.escape(', '.join(extra_parts))})" if extra_parts else ""
+            lines.append(f"\n📣 <b>{t_str}</b> · {title}{extra}")
+        elif lessons:
+            first_t = re.sub(r"\s+", "", lessons[0].get("time", ""))
+            if first_t.startswith(("9:30", "09:30", "9.30", "09.30")):
+                extra = f" ({html.escape(meeting)})" if meeting else ""
+                lines.append(f"\n📣 <b>09:00–09:25</b> · Классный час{extra}")
 
     if not lessons:
         lines.append("\nПар нет.")
