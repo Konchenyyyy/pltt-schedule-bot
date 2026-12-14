@@ -329,16 +329,17 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
         return 1000
 
     def row_spans(table_row):
-        spans = []
+        raw = []
         x = 0
         seen = set()
         for c in table_row.cells:
             w = cell_width(c._tc)
             if c._tc not in seen:
                 seen.add(c._tc)
-                spans.append((x, x + w, c))
+                raw.append((x, x + w, c))
             x += w
-        return spans
+        offset = 100000 - x
+        return [(x0 + offset, x1 + offset, c) for x0, x1, c in raw]
 
     for table in doc.tables:
         rows_spans = [row_spans(r) for r in table.rows]
