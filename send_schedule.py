@@ -603,7 +603,75 @@ def broadcast_many(client: httpx.Client, messages: list[tuple[int, str, dict | N
     deactivate_subscribers(client, blocked)
     if failed:
         send_one(client, OWNER_CHAT_ID, "Не ушло в:\n" + "\n".join(failed))
+def find_consultations_url(page_html: str) -> str | None:
+    base_page = "https://" + "pltt.ru/ru/studentsPtz/schedule/index.php"
+    docx_links = []
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\']+\.docx)["\'][^>]*>', page_html, re.I):
+        href = m.group(1)
+        start = max(0, m.start() - 400)
+        context = re.sub(r"<[^>]+>", " ", page_html[start:m.end()]).lower()
+        full_url = urljoin(base_page, href)
+        if "консультац" in context or "konsult" in href.lower():
+            return full_url
+        docx_links.append(full_url)
+    return docx_links[0] if docx_links else None
 
+
+def parse_consultations_docx(docx_bytes: bytes) -> list[dict[str, str]]:
+    with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
+        xml_data = zf.read("word/document.xml")
+    root = ET.fromstring(xml_data)
+    w_ns = "http://schemas." + "openxmlformats.org/wordprocessingml/2006/main"
+    ns = {"w": w_ns}
+
+    records: dict[str, list[str]] = {}
+    display_names: dict[str, str] = {}
+
+    for tbl in root.findall(".//w:tbl", ns):
+        for tr in tbl.findall(".//w:tr", ns):
+            cells = []
+            for tc in tr.findall(".//w:tc", ns):
+                txt = " ".join(t.text for t in tc.findall(".//w:t", ns) if t.text)
+                cells.append(re.sub(r"\s+", " ", txt).strip())
+            if len(cells) < 2:
+                continue
+
+            fio_idx = -1
+            for idx, c in enumerate(cells):
+                if re.search(r"[А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.", c):
+                    fio_idx = idx
+                    break
+            if fio_idx == -1:
+                continue
+
+            m_fio = re.search(r"([А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)", cells[fio_idx])
+            if not m_fio:
+                continue
+            fio = re.sub(r"\s+", " ", m_fio.group(1)).strip()
+            t_key = norm_key(fio).replace("ё", "е")
+
+            rest = [c for i, c in enumerate(cells) if i != fio_idx and c]
+            if not rest:
+                continue
+            if len(rest) >= 3:
+                cab, day_w, tm = rest[0], rest[1], rest[2]
+                info_line = f"{day_w}, {tm} · каб. {cab}"
+            else:
+                info_line = " · ".join(rest)
+
+            display_names[t_key] = fio
+            records.setdefault(t_key, [])
+            if info_line not in records[t_key]:
+                records[t_key].append(info_line)
+
+    out = []
+    for t_key, items in records.items():
+        name = display_names[t_key]
+        body = f"<b>Консультации · {html.escape(name)}</b>\n\n" + "\n".join(
+            f"• {html.escape(line)}" for line in items
+        )
+        out.append({"teacher_key": t_key, "teacher_name": name, "text": body})
+    return out
 def main() -> None:
     today = datetime.now(TZ).date()
     if MODE == "tomorrow":
