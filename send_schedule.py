@@ -516,7 +516,7 @@ def main() -> None:
                 (today - timedelta(days=7)).isoformat(),
                 (today - timedelta(days=30)).isoformat(),
             )
-
+            groups = sync_groups(client)
             doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
             active_days = [d for d in sorted(doc_urls) if d >= today]
             old_texts = fetch_cached_group_texts(client, active_days)
