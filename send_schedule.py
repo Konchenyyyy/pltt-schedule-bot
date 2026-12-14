@@ -316,7 +316,7 @@ def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path, tag: str) -> Pat
 def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     doc = Document(str(docx_path))
     result: dict[str, dict] = {}
-    w_ns = "{http://openxmlformats.org}"
+    w_ns = "{http://" + "schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
     def cell_width(tc) -> int:
         tcPr = tc.find(f"{w_ns}tcPr")
@@ -341,7 +341,8 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
         offset = 100000 - x
         return [(x0 + offset, x1 + offset, c) for x0, x1, c in raw]
 
-    for table in doc.tables:
+    all_tables = [Table(tbl, doc) for tbl in doc.element.body.iter(f"{w_ns}tbl")]
+    for table in all_tables:
         rows_spans = [row_spans(r) for r in table.rows]
         if len(rows_spans) < 2:
             continue
