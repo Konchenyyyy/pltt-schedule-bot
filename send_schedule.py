@@ -339,14 +339,14 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             main_k = norm_key(cell_text)
             if main_k:
                 keys_for_col.append((main_k, cell_text))
-            if "," in cell_text or "/" in cell_text:
-                m_pref = re.match(r"^\s*([А-ЯЁA-Z]{1,4})", cell_text, re.I)
-                pref = m_pref.group(1) if m_pref else ""
-                for part in re.split(r"[,/]", cell_text):
-                    part_clean = part.strip()
-                    if not part_clean:
+            m_pref = re.match(r"^\s*([А-ЯЁA-Z]{1,4})", cell_text, re.I)
+            if m_pref:
+                pref = m_pref.group(1)
+                for part in re.split(r"[,/\s]+", cell_text):
+                    part_clean = part.strip("-–—")
+                    if not part_clean or part_clean.lower() == pref.lower():
                         continue
-                    if pref and not re.match(r"^[А-ЯЁA-Z]{1,4}", part_clean, re.I):
+                    if not re.match(r"^[А-ЯЁA-Z]{1,4}", part_clean, re.I):
                         part_clean = f"{pref}-{part_clean}"
                     pk = norm_key(part_clean)
                     if pk and not any(x[0] == pk for x in keys_for_col):
