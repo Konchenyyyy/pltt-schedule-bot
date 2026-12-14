@@ -755,25 +755,36 @@ def main() -> None:
                         raw = fetch_bytes(client, url)
                         docx_path = doc_bytes_to_docx(raw, url, workdir, day.isoformat())
                         parsed = parse_doc_tables(docx_path)
+                        if not parsed:
+                            raise RuntimeError(
+                                f"Не удалось распознать таблицы расписания за {day.isoformat()}; "
+                                "старые записи в Supabase не будут перезаписаны пустыми данными."
+                            )
                         parsed_by_day[day] = parsed
-                        day_iso = day.isoformat()
-                for g in groups:
-                    g_key = norm_key(g["name"])
-                    new_text = format_day(g["name"], day, "", parsed.get(g_key))
 
+                # Сохраняем КАЖДУЮ дату отдельно. Раньше этот блок находился
+                # вне цикла скачивания файлов и использовал только последнюю
+                # переменную day/parsed — из-за этого в daily_schedules попадал
+                # только последний обработанный день.
+                for day, parsed in sorted(parsed_by_day.items()):
+                    day_iso = day.isoformat()
+                    for g in groups:
+                        g_key = norm_key(g["name"])
+                        new_text = format_day(g["name"], day, "", parsed.get(g_key))
 
-                    if day >= today:
-                        prev_text = old_texts.get((day_iso, g_key))
-                    if prev_text is not None and prev_text != new_text:
-                        changed_days_by_group[g_key].append(day)
-                    group_cache_rows.append(
-                        {
-                            "day": day_iso,
-                            "group_key": g_key,
-                            "text": new_text,
-                        }
-                    )
-                teacher_cache_rows.extend(extract_teacher_rows(day, parsed))
+                        prev_text = old_texts.get((day_iso, g_key)) if day >= today else None
+                        if prev_text is not None and prev_text != new_text:
+                            changed_days_by_group[g_key].append(day)
+
+                        group_cache_rows.append(
+                            {
+                                "day": day_iso,
+                                "group_key": g_key,
+                                "text": new_text,
+                            }
+                        )
+
+                    teacher_cache_rows.extend(extract_teacher_rows(day, parsed))
 
             upsert_rows(client, "daily_schedules", "day,group_key", group_cache_rows)
             upsert_rows(client, "teacher_schedules", "day,teacher_key", teacher_cache_rows)
