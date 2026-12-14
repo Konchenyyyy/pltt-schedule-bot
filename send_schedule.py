@@ -317,8 +317,18 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     doc = Document(str(docx_path))
     result: dict[str, dict] = {}
 
+    def row_unique_cells(table_row):
+        seen = set()
+        out = []
+        for c in table_row.cells:
+            if c._tc not in seen:
+                seen.add(c._tc)
+                out.append(c)
+        return out
+
     for table in doc.tables:
-        grid = [[" ".join(cell.text.split()) for cell in row.cells] for row in table.rows]
+        u_rows = [row_unique_cells(r) for r in table.rows]
+        grid = [[" ".join(c.text.split()) for c in r] for r in u_rows]
         if len(grid) < 2:
             continue
 
@@ -331,6 +341,7 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
         if header_idx is None:
             continue
 
+        header_len = len(grid[header_idx])
         col_info: dict[int, list[tuple[str, str]]] = {}
         for c_idx, cell_text in enumerate(grid[header_idx]):
             if c_idx < 2 or not cell_text:
@@ -359,15 +370,17 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
         for offset, row in enumerate(grid[header_idx + 1 :]):
             if len(row) < 3:
                 continue
+            shift = header_len - len(row)
             slot_raw = row[1] if len(row) > 1 else ""
             times = re.findall(r"\d{1,2}[:.]\d{2}", slot_raw)
-            time_str = f"{times[0].replace('.', ':')}–{times[1].replace('.', ':')}" if len(times) >= 2 else ""
+            time_str = f"{times[0].replace('.', ':')}-{times[1].replace('.', ':')}" if len(times) >= 2 else ""
 
             if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
                 for c_idx, keys_for_col in col_info.items():
-                    if c_idx >= len(row):
+                    real_idx = c_idx - shift
+                    if real_idx < 2 or real_idx >= len(row):
                         continue
-                    cell_text = row[c_idx]
+                    cell_text = row[real_idx]
                     if cell_text and "подъём флага" not in cell_text.lower() and "классный час" not in cell_text.lower():
                         for key, _ in keys_for_col:
                             result[key]["meeting"] = cell_text
@@ -378,11 +391,12 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                 continue
             lesson_num = num_match.group(1)
 
-            raw_row = table.rows[header_idx + 1 + offset]
+            raw_u_cells = u_rows[header_idx + 1 + offset]
             for c_idx, keys_for_col in col_info.items():
-                if c_idx >= len(row):
+                real_idx = c_idx - shift
+                if real_idx < 2 or real_idx >= len(raw_u_cells):
                     continue
-                cell = raw_row.cells[c_idx]
+                cell = raw_u_cells[real_idx]
                 lines = [" ".join(p.text.split()) for p in cell.paragraphs if p.text.strip()]
                 if not lines:
                     continue
