@@ -723,7 +723,7 @@ def main() -> None:
 
 
                     if day >= today:
-                    prev_text = old_texts.get((day_iso, g_key))
+                        prev_text = old_texts.get((day_iso, g_key))
                     if prev_text is not None and prev_text != new_text:
                         changed_days_by_group[g_key].append(day)
                     group_cache_rows.append(
