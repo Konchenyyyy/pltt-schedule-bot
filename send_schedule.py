@@ -316,35 +316,49 @@ def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path, tag: str) -> Pat
 def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     doc = Document(str(docx_path))
     result: dict[str, dict] = {}
+    w_ns = "{http://openxmlformats.org}"
 
-    def row_unique_cells(table_row):
+    def cell_width(tc) -> int:
+        tcPr = tc.find(f"{w_ns}tcPr")
+        if tcPr is not None:
+            tcW = tcPr.find(f"{w_ns}tcW")
+            if tcW is not None:
+                val = tcW.get(f"{w_ns}w")
+                if val and val.isdigit():
+                    return int(val)
+        return 1000
+
+    def row_spans(table_row):
+        spans = []
+        x = 0
         seen = set()
-        out = []
         for c in table_row.cells:
+            w = cell_width(c._tc)
             if c._tc not in seen:
                 seen.add(c._tc)
-                out.append(c)
-        return out
+                spans.append((x, x + w, c))
+            x += w
+        return spans
 
     for table in doc.tables:
-        u_rows = [row_unique_cells(r) for r in table.rows]
-        grid = [[" ".join(c.text.split()) for c in r] for r in u_rows]
+        rows_spans = [row_spans(r) for r in table.rows]
+        grid = [[" ".join(c.text.split()) for _, _, c in r] for r in rows_spans]
         if len(grid) < 2:
             continue
 
         header_idx = None
         for r_idx, row in enumerate(grid[:4]):
-            matches = sum(1 for c in row[2:] if re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", c))
+            matches = sum(1 for c in row if re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", c))
             if matches >= 2:
                 header_idx = r_idx
                 break
         if header_idx is None:
             continue
 
-        header_len = len(grid[header_idx])
-        col_info: dict[int, list[tuple[str, str]]] = {}
-        for c_idx, cell_text in enumerate(grid[header_idx]):
-            if c_idx < 2 or not cell_text:
+        col_info: list[tuple[int, int, list[tuple[str, str]]]] = []
+        for x0, x1, cell in rows_spans[header_idx]:
+            cell_text = " ".join(cell.text.split())
+            if not cell_text or not re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", cell_text):
                 continue
             keys_for_col: list[tuple[str, str]] = []
             main_k = norm_key(cell_text)
@@ -363,26 +377,35 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                     if pk and not any(x[0] == pk for x in keys_for_col):
                         keys_for_col.append((pk, part_clean))
             if keys_for_col:
-                col_info[c_idx] = keys_for_col
+                col_info.append((x0, x1, keys_for_col))
                 for k_item, k_name in keys_for_col:
                     result.setdefault(k_item, {"group_name": k_name, "meeting": "", "lessons": []})
 
-        for offset, row in enumerate(grid[header_idx + 1 :]):
-            if len(row) < 3:
+        for r_spans in rows_spans[header_idx + 1 :]:
+            if len(r_spans) < 2:
                 continue
-            shift = header_len - len(row)
-            slot_raw = row[1] if len(row) > 1 else ""
-            if not re.search(r"\d{1,2}[:.]\d{2}", slot_raw) and row:
-                slot_raw = row[0]
+            slot_raw = ""
+            for _, _, c in r_spans[:3]:
+                txt = " ".join(c.text.split())
+                if re.search(r"\d{1,2}[:.]\d{2}", txt):
+                    slot_raw = txt
+                    break
             times = re.findall(r"\d{1,2}[:.]\d{2}", slot_raw)
             time_str = f"{times[0].replace('.', ':')}-{times[1].replace('.', ':')}" if len(times) >= 2 else ""
 
+            def find_cell_by_x(hx0: int, hx1: int):
+                mid = (hx0 + hx1) // 2
+                for cx0, cx1, cell in r_spans:
+                    if cx0 <= mid <= cx1:
+                        return cell
+                return None
+
             if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
-                for c_idx, keys_for_col in col_info.items():
-                    real_idx = c_idx - shift
-                    if real_idx < 1 or real_idx >= len(row):
+                for hx0, hx1, keys_for_col in col_info:
+                    cell = find_cell_by_x(hx0, hx1)
+                    if cell is None:
                         continue
-                    cell_text = row[real_idx]
+                    cell_text = " ".join(cell.text.split())
                     if cell_text and "подъём флага" not in cell_text.lower() and "классный час" not in cell_text.lower():
                         for key, _ in keys_for_col:
                             result[key]["meeting"] = cell_text
@@ -393,12 +416,10 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                 continue
             lesson_num = num_match.group(1)
 
-            raw_u_cells = u_rows[header_idx + 1 + offset]
-            for c_idx, keys_for_col in col_info.items():
-                real_idx = c_idx - shift
-                if real_idx < 1 or real_idx >= len(raw_u_cells):
+            for hx0, hx1, keys_for_col in col_info:
+                cell = find_cell_by_x(hx0, hx1)
+                if cell is None:
                     continue
-                cell = raw_u_cells[real_idx]
                 lines = [" ".join(p.text.split()) for p in cell.paragraphs if p.text.strip()]
                 if not lines:
                     continue
