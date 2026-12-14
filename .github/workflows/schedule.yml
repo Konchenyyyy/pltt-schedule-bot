@@ -17,6 +17,9 @@ on:
       sync_only:
         type: boolean
         default: false
+      broadcast_text:
+        type: string
+        default: ''
 
 jobs:
   send:
@@ -33,6 +36,7 @@ jobs:
           OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          MODE: ${{ inputs.mode || (github.event.schedule == '0 17 * * 0-4' && 'tomorrow' || (github.event.schedule == '0 4 * * 1-5' && 'today' || 'cache')) }}
+          MODE: ${{ inputs.mode || (github.event.schedule == '0 17 * * 0-4' && 'tomorrow' || (github.event.schedule == '13 11,14 * * *' && 'cache' || 'today')) }}
           SYNC_ONLY: ${{ inputs.sync_only && '1' || '0' }}
+          BROADCAST_TEXT: ${{ inputs.broadcast_text || '' }}
         run: python send_schedule.py
