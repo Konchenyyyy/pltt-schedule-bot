@@ -1,6 +1,9 @@
 import html
 import os
 import re
+import io
+import zipfile
+import xml.etree.ElementTree as ET
 import subprocess
 import tempfile
 import time
@@ -91,6 +94,64 @@ def fetch_html(client: httpx.Client, url: str) -> str:
 def norm_key(name: str) -> str:
     cleaned = name.lower().replace("ё", "е")
     return re.sub(r"[^a-zа-я0-9]", "", cleaned)
+    def find_consultations_url(page_html: str) -> str | None:
+    for m in re.finditer(r'<a[^>]+href=["\']([^"\']+\.docx)["\'][^>]*>(.*?)</a>', page_html, re.I | re.S):
+        href, inner = m.group(1), re.sub(r"<[^>]+>", " ", m.group(2))
+        if "консультац" in inner.lower() or "консультац" in href.lower():
+            return urljoin(SCHEDULE_URL, href)
+    return None
+
+
+def parse_consultations_docx(docx_bytes: bytes) -> list[dict[str, str]]:
+    with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
+        xml_data = zf.read("word/document.xml")
+    root = ET.fromstring(xml_data)
+    ns = {"w": "http://openxmlformats.org"}
+
+    records: dict[str, list[str]] = {}
+    display_names: dict[str, str] = {}
+
+    for tbl in root.findall(".//w:tbl", ns):
+        for tr in tbl.findall(".//w:tr", ns):
+            cells = []
+            for tc in tr.findall(".//w:tc", ns):
+                txt = " ".join(t.text for t in tc.findall(".//w:t", ns) if t.text)
+                cells.append(re.sub(r"\s+", " ", txt).strip())
+            if len(cells) < 2:
+                continue
+
+            fio_idx = -1
+            for idx, c in enumerate(cells):
+                if re.search(r"[А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.", c):
+                    fio_idx = idx
+                    break
+            if fio_idx == -1:
+                continue
+
+            raw_fio = cells[fio_idx]
+            m_fio = re.search(r"([А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)", raw_fio)
+            if not m_fio:
+                continue
+            fio = re.sub(r"\s+", " ", m_fio.group(1)).strip()
+            t_key = norm_key(fio)
+
+            rest = [c for i, c in enumerate(cells) if i != fio_idx and c and not c.isdigit()]
+            if not rest:
+                continue
+            info_line = " · ".join(rest)
+            display_names[t_key] = fio
+            records.setdefault(t_key, [])
+            if info_line not in records[t_key]:
+                records[t_key].append(info_line)
+
+    out = []
+    for t_key, items in records.items():
+        name = display_names[t_key]
+        body = f"<b>Консультации · {html.escape(name)}</b>\n\n" + "\n".join(
+            f"• {html.escape(line)}" for line in items
+        )
+        out.append({"teacher_key": t_key, "teacher_name": name, "text": body})
+    return out
 
 def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
     found: dict[str, dict[str, str]] = {}
@@ -550,6 +611,16 @@ def main() -> None:
                 (today - timedelta(days=30)).isoformat(),
             )
             groups = fetch_groups(client)
+            try:
+                page_html = client.get(SCHEDULE_URL).text
+                cons_url = find_consultations_url(page_html)
+                if cons_url:
+                    cons_bytes = client.get(cons_url).content
+                    cons_rows = parse_consultations_docx(cons_bytes)
+                    if cons_rows:
+                        upsert_rows(client, "teacher_consultations", cons_rows, on_conflict="teacher_key")
+            except Exception as e:
+                print("Consultations sync skipped:", e)
             doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
             active_days = [d for d in sorted(doc_urls) if d >= today]
             old_texts = fetch_cached_group_texts(client, active_days)
