@@ -350,21 +350,37 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
 
         header_idx = None
         for r_idx, row in enumerate(grid[:4]):
-            matches = sum(1 for c in row[2:] if re.search(r"[А-ЯЁA-Z]{1,4}-\d", c))
+            matches = sum(1 for c in row[2:] if re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", c))
             if matches >= 2:
                 header_idx = r_idx
                 break
         if header_idx is None:
             continue
 
-        col_info: dict[int, tuple[str, str]] = {}
+        col_info: dict[int, list[tuple[str, str]]] = {}
         for c_idx, cell_text in enumerate(grid[header_idx]):
             if c_idx < 2 or not cell_text:
                 continue
-            key = norm_key(cell_text)
-            if key:
-                col_info[c_idx] = (key, cell_text)
-                result.setdefault(key, {"group_name": cell_text, "meeting": "", "lessons": []})
+            keys_for_col: list[tuple[str, str]] = []
+            main_k = norm_key(cell_text)
+            if main_k:
+                keys_for_col.append((main_k, cell_text))
+            if "," in cell_text or "/" in cell_text:
+                m_pref = re.match(r"^\s*([А-ЯЁA-Z]{1,4})", cell_text, re.I)
+                pref = m_pref.group(1) if m_pref else ""
+                for part in re.split(r"[,/]", cell_text):
+                    part_clean = part.strip()
+                    if not part_clean:
+                        continue
+                    if pref and not re.match(r"^[А-ЯЁA-Z]{1,4}", part_clean, re.I):
+                        part_clean = f"{pref}-{part_clean}"
+                    pk = norm_key(part_clean)
+                    if pk and not any(x[0] == pk for x in keys_for_col):
+                        keys_for_col.append((pk, part_clean))
+            if keys_for_col:
+                col_info[c_idx] = keys_for_col
+                for k_item, k_name in keys_for_col:
+                    result.setdefault(k_item, {"group_name": k_name, "meeting": "", "lessons": []})
 
         for offset, row in enumerate(grid[header_idx + 1 :]):
             if len(row) < 3:
@@ -374,12 +390,13 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             time_str = f"{times[0].replace('.', ':')}–{times[1].replace('.', ':')}" if len(times) >= 2 else ""
 
             if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
-                for c_idx, (key, _) in col_info.items():
+                for c_idx, keys_for_col in col_info.items():
                     if c_idx >= len(row):
                         continue
                     cell_text = row[c_idx]
                     if cell_text and "подъём флага" not in cell_text.lower() and "классный час" not in cell_text.lower():
-                        result[key]["meeting"] = cell_text
+                        for key, _ in keys_for_col:
+                            result[key]["meeting"] = cell_text
                 continue
 
             num_match = re.match(r"^\s*(\d)", slot_raw)
@@ -388,17 +405,18 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             lesson_num = num_match.group(1)
 
             raw_row = table.rows[header_idx + 1 + offset]
-            for c_idx, (key, _) in col_info.items():
+            for c_idx, keys_for_col in col_info.items():
                 if c_idx >= len(row):
                     continue
                 cell = raw_row.cells[c_idx]
                 lines = [" ".join(p.text.split()) for p in cell.paragraphs if p.text.strip()]
                 if not lines:
                     continue
-                lessons = result[key]["lessons"]
-                if lessons and lessons[-1]["lesson"] == lesson_num:
-                    continue
-                lessons.append({"lesson": lesson_num, "time": time_str, "lines": lines})
+                for key, _ in keys_for_col:
+                    lessons = result[key]["lessons"]
+                    if lessons and lessons[-1]["lesson"] == lesson_num:
+                        continue
+                    lessons.append({"lesson": lesson_num, "time": time_str, "lines": lines})
 
     return result
 
