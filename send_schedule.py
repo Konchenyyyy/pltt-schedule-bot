@@ -718,8 +718,21 @@ def main() -> None:
                         parsed_by_day[day] = parsed
                         day_iso = day.isoformat()
                         for g in groups:
-                            g_key = norm_key(g["name"])
-                            new_text = format_day(g["name"], day, "", parsed.get(g_key))
+                    g_key = norm_key(g["name"])
+                    g_lessons = parsed.get(g_key)
+                    if not g_lessons and "," in g["name"]:
+                        parts = [norm_key(p) for p in g["name"].split(",") if p.strip()]
+                        merged: dict[int, list[str]] = {}
+                        for p in parts:
+                            sub_k = p if p in parsed else next((k for k in parsed if k.endswith(p)), None)
+                            if sub_k:
+                                for num, lines in parsed[sub_k].items():
+                                    for ln in lines:
+                                        if ln not in merged.setdefault(num, []):
+                                            merged[num].append(ln)
+                        if merged:
+                            g_lessons = merged
+                    new_text = format_day(g["name"], day, "", g_lessons)
                             if day >= today:
                                 prev_text = old_texts.get((day_iso, g_key))
                                 if prev_text is not None and prev_text != new_text:
