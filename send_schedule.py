@@ -411,10 +411,21 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                             result[key]["meeting"] = cell_text
                 continue
 
-            num_match = re.match(r"^\s*(\d)", slot_raw)
-            if not num_match:
+            num_match = re.match(r"^\s*([1-8])\b", slot_raw)
+            if num_match:
+                lesson_num = num_match.group(1)
+            elif time_str.startswith(("09:00", "09:30")):
+                lesson_num = "1"
+            elif time_str.startswith(("10:40", "11:00")):
+                lesson_num = "2"
+            elif time_str.startswith(("12:40", "12:50")):
+                lesson_num = "3"
+            elif time_str.startswith(("14:20",)):
+                lesson_num = "4"
+            elif time_str.startswith(("16:00", "15:50")):
+                lesson_num = "5"
+            else:
                 continue
-            lesson_num = num_match.group(1)
 
             for hx0, hx1, keys_for_col in col_info:
                 cell = find_cell_by_x(hx0, hx1)
