@@ -372,13 +372,15 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                 continue
             shift = header_len - len(row)
             slot_raw = row[1] if len(row) > 1 else ""
+            if not re.search(r"\d{1,2}[:.]\d{2}", slot_raw) and row:
+                slot_raw = row[0]
             times = re.findall(r"\d{1,2}[:.]\d{2}", slot_raw)
             time_str = f"{times[0].replace('.', ':')}-{times[1].replace('.', ':')}" if len(times) >= 2 else ""
 
             if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
                 for c_idx, keys_for_col in col_info.items():
                     real_idx = c_idx - shift
-                    if real_idx < 2 or real_idx >= len(row):
+                    if real_idx < 1 or real_idx >= len(row):
                         continue
                     cell_text = row[real_idx]
                     if cell_text and "подъём флага" not in cell_text.lower() and "классный час" not in cell_text.lower():
@@ -394,7 +396,7 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             raw_u_cells = u_rows[header_idx + 1 + offset]
             for c_idx, keys_for_col in col_info.items():
                 real_idx = c_idx - shift
-                if real_idx < 2 or real_idx >= len(raw_u_cells):
+                if real_idx < 1 or real_idx >= len(raw_u_cells):
                     continue
                 cell = raw_u_cells[real_idx]
                 lines = [" ".join(p.text.split()) for p in cell.paragraphs if p.text.strip()]
