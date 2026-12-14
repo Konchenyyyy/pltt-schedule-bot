@@ -23,7 +23,8 @@ OWNER_CHAT_ID = os.environ["OWNER_CHAT_ID"].strip()
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_KEY = os.environ["SUPABASE_KEY"].strip()
 MODE = os.environ.get("MODE", "today").strip().lower()
-SYNC_ONLY = os.environ.get("SYNC_ONLY", "0").strip() == "1"
+SYNC_ONLY = os.environ.get("SYNC_ONLY", "0") == "1"
+BROADCAST_TEXT = os.environ.get("BROADCAST_TEXT", "").strip()
 
 TZ = ZoneInfo("Europe/Moscow")
 WEEKDAYS = [
@@ -625,6 +626,19 @@ def main() -> None:
 
             subs = fetch_active_subscribers(client)
             if not subs:
+                return
+
+            if BROADCAST_TEXT:
+                subs = fetch_active_subscribers(client)
+                if not subs:
+                    return
+                notice = f"<b>Объявление</b>\n\n{html.escape(BROADCAST_TEXT)}"
+                broadcast_many(client, [(s["chat_id"], notice, None) for s in subs])
+                send_one(
+                    client,
+                    OWNER_CHAT_ID,
+                    f"Объявление отправлено через GitHub: <b>{len(subs)}</b> чел.",
+                )
                 return
 
             if MODE == "cache":
