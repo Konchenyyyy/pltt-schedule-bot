@@ -697,7 +697,7 @@ def main() -> None:
                     cons_bytes = client.get(cons_url).content
                     cons_rows = parse_consultations_docx(cons_bytes)
                     if cons_rows:
-                        upsert_rows(client, "teacher_consultations", cons_rows, on_conflict="teacher_key")
+                        upsert_rows(client, "teacher_consultations", "teacher_key", cons_rows)
             except Exception as e:
                 print("Consultations sync skipped:", e)
             doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
