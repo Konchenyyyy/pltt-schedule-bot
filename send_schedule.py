@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 from bs4 import BeautifulSoup
+from docx import Document
 from docx.table import Table
 
 BASE_URL = "https://pltt.ru"
