@@ -92,7 +92,8 @@ def fetch_html(client: httpx.Client, url: str) -> str:
     return fetch_bytes(client, url).decode("utf-8", errors="replace")
 
 def norm_key(name: str) -> str:
-    cleaned = name.lower().replace("ё", "е")
+    lat_to_cyr = str.maketrans("abcehkmnoptx", "абсенкмнортх")
+    cleaned = name.lower().replace("ё", "е").translate(lat_to_cyr)
     return re.sub(r"[^a-zа-я0-9]", "", cleaned)
 
     def find_consultations_url(page_html: str) -> str | None:
@@ -165,40 +166,13 @@ def parse_consultations_docx(docx_bytes: bytes) -> list[dict[str, str]]:
         out.append({"teacher_key": t_key, "teacher_name": name, "text": body})
     return out
 def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
-    found: dict[str, dict[str, str]] = {}
-    queue = [SCHEDULE_INDEX]
-    visited: set[str] = set()
-
-    while queue and len(visited) < 15:
-        page_url = queue.pop(0)
-        if page_url in visited:
-            continue
-        visited.add(page_url)
-
-        soup = BeautifulSoup(fetch_html(client, page_url), "html.parser")
-
-        for a in soup.select('a[href*="/ru/students/schedule/"]'):
-            href = (a.get("href") or "").strip()
-            full_url = urljoin(BASE_URL, href).split("#")[0].split("?")[0]
-            if not full_url.endswith("/"):
-                full_url += "/"
-            m = re.fullmatch(r"https://pltt\.ru/ru/students/schedule/([^/]+)/", full_url)
-            if not m:
-                continue
-            slug = m.group(1)
-            name = " ".join(a.get_text(" ", strip=True).split())
-            if not name or slug.isdigit():
-                continue
-            found[slug] = {"slug": slug, "name": name, "url": full_url}
-
-        for a in soup.select("a[href]"):
-            href = (a.get("href") or "").strip()
-            if "/ru/students/schedule/" not in href:
-                continue
-            if "PAGEN_" in href or "page=" in href:
-                next_url = urljoin(BASE_URL, href).split("#")[0]
-                if next_url not in visited and next_url not in queue:
-                    queue.append(next_url)
+    r = client.get(
+        f"{SUPABASE_URL}/rest/v1/groups?select=slug,name,url&order=name.asc",
+        headers=sb_headers(),
+    )
+    r.raise_for_status()
+    rows = r.json()
+    return rows if rows else []
 
     return sorted(found.values(), key=lambda x: x["name"].lower())
 
