@@ -96,16 +96,16 @@ def norm_key(name: str) -> str:
     return re.sub(r"[^a-zа-я0-9]", "", cleaned)
 
     def find_consultations_url(page_html: str) -> str | None:
-    docx_links = []
-    for m in re.finditer(r'<a[^>]+href=["\']([^"\']+\.docx)["\'][^>]*>', page_html, re.I):
-        href = m.group(1)
-        start = max(0, m.start() - 400)
-        context = re.sub(r"<[^>]+>", " ", page_html[start:m.end()]).lower()
-        full_url = urljoin(SCHEDULE_URL, href)
-        if "консультац" in context or "konsult" in href.lower():
-            return full_url
-        docx_links.append(full_url)
-    return docx_links[0] if docx_links else None
+        docx_links = []
+        for m in re.finditer(r'<a[^>]+href=["\']([^"\']+\.docx)["\'][^>]*>', page_html, re.I):
+            href = m.group(1)
+            start = max(0, m.start() - 400)
+            context = re.sub(r"<[^>]+>", " ", page_html[start:m.end()]).lower()
+            full_url = urljoin(SCHEDULE_URL, href)
+            if "консультац" in context or "konsult" in href.lower():
+                return full_url
+            docx_links.append(full_url)
+        return docx_links[0] if docx_links else None
 
 
 def parse_consultations_docx(docx_bytes: bytes) -> list[dict[str, str]]:
