@@ -717,26 +717,11 @@ def main() -> None:
                         parsed = parse_doc_tables(docx_path)
                         parsed_by_day[day] = parsed
                         day_iso = day.isoformat()
-                        for g in groups:
-                            g_key = norm_key(g["name"])
-                            g_lessons = parsed.get(g_key)
-                            if not g_lessons and "," in g["name"]:
-                            parts = [norm_key(p) for p in g["name"].split(",") if p.strip()]
-                            merged_lessons: dict[int, list[str]] = {}
-                            merged_meeting = ""
-                            for p in parts:
-                            sub_k = p if p in parsed else next((k for k in parsed if k.endswith(p)), None)
-                            if sub_k and isinstance(parsed[sub_k], dict):
-                                if not merged_meeting:
-                                    merged_meeting = parsed[sub_k].get("meeting", "")
-                                sub_lessons = parsed[sub_k].get("lessons", {})
-                                for num, lines in sub_lessons.items():
-                                    for ln in lines:
-                                        if ln not in merged_lessons.setdefault(num, []):
-                                            merged_lessons[num].append(ln)
-                        if merged_lessons or merged_meeting:
-                            g_lessons = {"meeting": merged_meeting, "lessons": merged_lessons}
-                            new_text = format_day(g["name"], day, "", g_lessons)
+                for g in groups:
+                    g_key = norm_key(g["name"])
+                    new_text = format_day(g["name"], day, "", parsed.get(g_key))
+
+
                             if day >= today:
                                 prev_text = old_texts.get((day_iso, g_key))
                                 if prev_text is not None and prev_text != new_text:
