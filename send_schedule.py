@@ -101,7 +101,8 @@ def norm_key(name: str) -> str:
             href = m.group(1)
             start = max(0, m.start() - 400)
             context = re.sub(r"<[^>]+>", " ", page_html[start:m.end()]).lower()
-            full_url = urljoin(SCHEDULE_URL, href)
+            base_page = "https://" + "pltt.ru/ru/studentsPtz/schedule/index.php"
+            full_url = urljoin(base_page, href)
             if "консультац" in context or "konsult" in href.lower():
                 return full_url
             docx_links.append(full_url)
@@ -622,7 +623,7 @@ def main() -> None:
             )
             groups = fetch_groups(client)
             try:
-                page_html = client.get(SCHEDULE_URL).text
+                page_html = client.get("https://" + "pltt.ru/ru/studentsPtz/schedule/index.php").text
                 cons_url = find_consultations_url(page_html)
                 if cons_url:
                     cons_bytes = client.get(cons_url).content
