@@ -259,6 +259,33 @@ def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
         start += step
     return rows
 
+
+def fetch_broadcast_subscribers(client: httpx.Client) -> list[dict]:
+    """Return every registered subscriber for an administrator's manual broadcast.
+
+    Unlike scheduled notifications, manual announcements must not be filtered
+    by the active preference or by whether a group has been selected.
+    """
+    rows: list[dict] = []
+    step = 1000
+    start = 0
+    while True:
+        r = client.get(
+            f"{SUPABASE_URL}/rest/v1/subscribers",
+            headers=sb_headers({"Range": f"{start}-{start + step - 1}"}),
+            params={
+                "select": "chat_id",
+                "order": "chat_id.asc",
+            },
+        )
+        r.raise_for_status()
+        batch = r.json()
+        rows.extend(batch)
+        if len(batch) < step:
+            break
+        start += step
+    return rows
+
 def deactivate_subscribers(client: httpx.Client, chat_ids: list[int]) -> None:
     if not chat_ids:
         return
@@ -806,7 +833,7 @@ def main() -> None:
                 return
 
             if BROADCAST_TEXT:
-                subs = fetch_active_subscribers(client)
+                subs = fetch_broadcast_subscribers(client)
                 if not subs:
                     return
                 notice = f"<b>Объявление</b>\n\n{html.escape(BROADCAST_TEXT)}"
