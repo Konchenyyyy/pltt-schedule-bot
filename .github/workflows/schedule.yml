@@ -19,14 +19,21 @@ on:
         type: string
         default: ''
 
+# Запуски по расписанию и ручные не пересекаются и не шлют дубли
+concurrency:
+  group: pltt-schedule
+  cancel-in-progress: false
+
 jobs:
   send:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libreoffice-writer
       - run: pip install -r requirements.txt
       - env:
@@ -34,7 +41,7 @@ jobs:
           OWNER_CHAT_ID: ${{ secrets.OWNER_CHAT_ID }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
-          MODE: ${{ inputs.mode || (github.event.schedule == '0 17 * * 0-4' && 'tomorrow' || (github.event.schedule == '13 6,9,11,14,17 * * *' && 'cache' || 'today')) }}
+          MODE: ${{ inputs.mode || 'cache' }}
           SYNC_ONLY: ${{ inputs.sync_only && '1' || '0' }}
           BROADCAST_TEXT: ${{ inputs.broadcast_text || '' }}
         run: python send_schedule.py
