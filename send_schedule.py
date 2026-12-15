@@ -481,6 +481,105 @@ def is_morning_class_hour(item: dict) -> bool:
     )
 
 
+WEEKDAYS_SHORT = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
+MSG_SEPARATOR = "\n\n──────────\n\n"
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _plain(fragment: str) -> str:
+    return html.unescape(_TAG_RE.sub("", fragment)).strip()
+
+
+def parse_lesson_blocks(text: str) -> dict[str, tuple[str, str]]:
+    """Turn a stored day text back into {lesson key: (time, description)}."""
+    blocks: dict[str, tuple[str, str]] = {}
+    seen: dict[str, int] = defaultdict(int)
+    for part in text.split("\n\n")[1:]:  # the first part is the header
+        lines = [ln for ln in part.split("\n") if _plain(ln)]
+        if not lines:
+            continue
+        first = _plain(lines[0])
+        m = re.match(r"^(\d)️?⃣\s*(.*)$", first)
+        if m:
+            num, time_part = m.group(1), m.group(2)
+            body = " · ".join(_plain(ln) for ln in lines[1:] if _plain(ln))
+        elif first.startswith("📣"):
+            num, time_part, body = "📣", "", first[1:].strip()
+        else:
+            continue  # "Пар нет." and similar
+        key = f"{num}#{seen[num]}"
+        seen[num] += 1
+        blocks[key] = (time_part, body)
+    return blocks
+
+
+def _lesson_str(item: tuple[str, str]) -> str:
+    time_part, body = item
+    return html.escape(f"{time_part} {body}".strip())
+
+
+def diff_lessons(old_text: str, new_text: str) -> list[str]:
+    """Compact human-readable list of what changed between two day texts."""
+    old, new = parse_lesson_blocks(old_text), parse_lesson_blocks(new_text)
+
+    def order(k: str) -> tuple[int, int, str]:
+        num = k.split("#")[0]
+        if num == "📣":
+            return (0, 0, k)
+        return (1, int(num) if num.isdigit() else 99, k)
+
+    lines: list[str] = []
+    for k in sorted(set(old) | set(new), key=order):
+        num = k.split("#")[0]
+        icon = "📣" if num == "📣" else KEYCAP.get(int(num), f"#{num}") if num.isdigit() else num
+        o, n = old.get(k), new.get(k)
+        if o == n:
+            continue
+        if o and n:
+            if o[1] == n[1]:
+                lines.append(f"{icon} {html.escape(o[1])}\n⏰ {html.escape(o[0])} → {html.escape(n[0])}")
+            else:
+                if o[0] == n[0]:  # same time: show it once, only the lesson changed
+                    lines.append(f"{icon} <s>{html.escape(o[1])}</s>\n→ {html.escape(n[1])}")
+                else:
+                    lines.append(f"{icon} <s>{_lesson_str(o)}</s>\n→ {_lesson_str(n)}")
+        elif n:
+            lines.append(f"{icon} ➕ {_lesson_str(n)}")
+        else:
+            lines.append(f"{icon} ➖ <s>{_lesson_str(o)}</s>")
+    return lines
+
+
+def format_change(group_name: str, day: date, old_text: str, new_text: str) -> str:
+    head = (
+        f"✏️ <b>{html.escape(group_name)}</b> · "
+        f"{WEEKDAYS_SHORT[day.weekday()]} {day:%d.%m} — изменения"
+    )
+    lines = diff_lessons(old_text, new_text)
+    if not lines:
+        # Something changed that we cannot describe line by line: show the new day.
+        return f"{head}\n\n{new_text}"
+    return head + "\n\n" + "\n".join(lines)
+
+
+def pack_messages(sections: list[str], limit: int = 3800) -> list[str]:
+    """Glue sections into as few Telegram messages as possible."""
+    out: list[str] = []
+    cur = ""
+    for sec in sections:
+        if len(sec) > limit:
+            sec = sec[:limit].rsplit("\n", 1)[0]
+        if cur and len(cur) + len(MSG_SEPARATOR) + len(sec) <= limit:
+            cur += MSG_SEPARATOR + sec
+        else:
+            if cur:
+                out.append(cur)
+            cur = sec
+    if cur:
+        out.append(cur)
+    return out
+
+
 def _diff_key(text: str) -> str:
     head, sep, rest = text.partition("\n")
     return head.rstrip(" ·") + sep + rest
@@ -760,7 +859,8 @@ def main() -> None:
             group_cache_rows: list[dict[str, str]] = []
             teacher_cache_rows: list[dict[str, str]] = []
             teacher_keys_by_day: dict[date, set[str]] = {}
-            changed_days_by_group: dict[str, list[date]] = defaultdict(list)
+            changed_days_by_group: dict[str, list[tuple[date, str, str]]] = defaultdict(list)
+            new_texts: dict[tuple[str, str], str] = {}
 
             if doc_urls:
                 with tempfile.TemporaryDirectory() as tmp:
@@ -789,8 +889,9 @@ def main() -> None:
 
                         prev_text = old_texts.get((day_iso, g_key)) if day >= today else None
                         if prev_text is not None and _diff_key(prev_text) != _diff_key(new_text):
-                            changed_days_by_group[g_key].append(day)
+                            changed_days_by_group[g_key].append((day, prev_text, new_text))
 
+                        new_texts[(day_iso, g_key)] = new_text
                         group_cache_rows.append(
                             {
                                 "day": day_iso,
@@ -828,20 +929,27 @@ def main() -> None:
             if not subs:
                 return
 
+            groups_by_slug = {g["slug"]: g for g in groups}
+
             if changed_days_by_group:
-                groups_by_slug = {g["slug"]: g for g in groups}
-                markup = {"inline_keyboard": [[{"text": "Посмотреть расписание", "callback_data": "days"}]]}
+                change_cache: dict[str, list[str]] = {}
                 change_messages: list[tuple[int, str, dict | None]] = []
                 for sub in subs:
                     group = groups_by_slug.get(sub["group_slug"])
                     if not group:
                         continue
-                    c_days = changed_days_by_group.get(norm_key(group["name"]))
-                    if not c_days:
+                    items = changed_days_by_group.get(norm_key(group["name"]))
+                    if not items:
                         continue
-                    days_human = ", ".join(f"{WEEKDAYS[d.weekday()]} ({d:%d.%m})" for d in c_days)
-                    notice = f"Обновили расписание: <b>{days_human}</b>."
-                    change_messages.append((sub["chat_id"], notice, markup))
+                    if group["slug"] not in change_cache:
+                        change_cache[group["slug"]] = pack_messages(
+                            [
+                                format_change(group["name"], d, old, new)
+                                for d, old, new in sorted(items, key=lambda x: x[0])
+                            ]
+                        )
+                    for msg in change_cache[group["slug"]]:
+                        change_messages.append((sub["chat_id"], msg, None))
                 broadcast_many(client, change_messages)
 
             if MODE == "cache":
@@ -853,10 +961,24 @@ def main() -> None:
                 ]
                 if not fresh_days:
                     return
-                days_human = ", ".join(f"{WEEKDAYS[d.weekday()]} ({d:%d.%m})" for d in fresh_days)
-                notice = f"Выложили новое расписание: <b>{days_human}</b>."
-                markup = {"inline_keyboard": [[{"text": "Посмотреть расписание", "callback_data": "days"}]]}
-                broadcast_many(client, [(s["chat_id"], notice, markup) for s in subs])
+                # The notification IS the schedule of the subscriber's group: no extra taps.
+                fresh_cache: dict[str, list[str]] = {}
+                fresh_messages: list[tuple[int, str, dict | None]] = []
+                for sub in subs:
+                    group = groups_by_slug.get(sub["group_slug"])
+                    if not group:
+                        continue
+                    if group["slug"] not in fresh_cache:
+                        g_key = norm_key(group["name"])
+                        sections = [
+                            "🆕 " + new_texts[(d.isoformat(), g_key)]
+                            for d in fresh_days
+                            if (d.isoformat(), g_key) in new_texts
+                        ]
+                        fresh_cache[group["slug"]] = pack_messages(sections)
+                    for msg in fresh_cache[group["slug"]]:
+                        fresh_messages.append((sub["chat_id"], msg, None))
+                broadcast_many(client, fresh_messages)
                 upsert_rows(client, "notified_days", "day", [{"day": d.isoformat()} for d in fresh_days])
                 return
 
