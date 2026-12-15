@@ -343,6 +343,10 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
         return [(x0 + offset, x1 + offset, c) for x0, x1, c in raw]
 
     all_tables = [Table(tbl, doc) for tbl in doc.element.body.iter(f"{w_ns}tbl")]
+    # Word may expose a vertically merged cell in several consecutive rows.
+    # Remember which source cell has already been assigned to each group so
+    # the same lesson is not duplicated into every pair covered by the merge.
+    assigned_cells: set[tuple[str, object]] = set()
     for table in all_tables:
         rows_spans = [row_spans(r) for r in table.rows]
         if len(rows_spans) < 2:
@@ -435,10 +439,14 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
                 if not lines:
                     continue
                 for key, _ in keys_for_col:
+                    cell_key = (key, cell._tc)
+                    if cell_key in assigned_cells:
+                        continue
                     lessons = result[key]["lessons"]
                     if lessons and lessons[-1]["lesson"] == lesson_num:
                         continue
                     lessons.append({"lesson": lesson_num, "time": time_str, "lines": lines})
+                    assigned_cells.add(cell_key)
 
     return result
 
