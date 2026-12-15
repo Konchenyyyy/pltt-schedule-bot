@@ -97,75 +97,7 @@ def norm_key(name: str) -> str:
     cleaned = name.lower().replace("ё", "е").translate(lat_to_cyr)
     return re.sub(r"[^a-zа-я0-9]", "", cleaned)
 
-    def find_consultations_url(page_html: str) -> str | None:
-        docx_links = []
-        for m in re.finditer(r'<a[^>]+href=["\']([^"\']+\.docx)["\'][^>]*>', page_html, re.I):
-            href = m.group(1)
-            start = max(0, m.start() - 400)
-            context = re.sub(r"<[^>]+>", " ", page_html[start:m.end()]).lower()
-            base_page = "https://" + "pltt.ru/ru/studentsPtz/schedule/index.php"
-            full_url = urljoin(base_page, href)
-            if "консультац" in context or "konsult" in href.lower():
-                return full_url
-            docx_links.append(full_url)
-        return docx_links[0] if docx_links else None
 
-
-def parse_consultations_docx(docx_bytes: bytes) -> list[dict[str, str]]:
-    with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
-        xml_data = zf.read("word/document.xml")
-    root = ET.fromstring(xml_data)
-    w_ns = "http://schemas." + "openxmlformats.org/wordprocessingml/2006/main"
-    ns = {"w": w_ns}
-
-    records: dict[str, list[str]] = {}
-    display_names: dict[str, str] = {}
-
-    for tbl in root.findall(".//w:tbl", ns):
-        for tr in tbl.findall(".//w:tr", ns):
-            cells = []
-            for tc in tr.findall(".//w:tc", ns):
-                txt = " ".join(t.text for t in tc.findall(".//w:t", ns) if t.text)
-                cells.append(re.sub(r"\s+", " ", txt).strip())
-            if len(cells) < 2:
-                continue
-
-            fio_idx = -1
-            for idx, c in enumerate(cells):
-                if re.search(r"[А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.", c):
-                    fio_idx = idx
-                    break
-            if fio_idx == -1:
-                continue
-
-            m_fio = re.search(r"([А-ЯЁ][а-яё]{2,}\s+[А-ЯЁ]\.\s*[А-ЯЁ]\.)", cells[fio_idx])
-            if not m_fio:
-                continue
-            fio = re.sub(r"\s+", " ", m_fio.group(1)).strip()
-            t_key = norm_key(fio).replace("ё", "е")
-
-            rest = [c for i, c in enumerate(cells) if i != fio_idx and c]
-            if not rest:
-                continue
-            if len(rest) >= 3:
-                cab, day_w, tm = rest[0], rest[1], rest[2]
-                info_line = f"{day_w}, {tm} · каб. {cab}"
-            else:
-                info_line = " · ".join(rest)
-
-            display_names[t_key] = fio
-            records.setdefault(t_key, [])
-            if info_line not in records[t_key]:
-                records[t_key].append(info_line)
-
-    out = []
-    for t_key, items in records.items():
-        name = display_names[t_key]
-        body = f"<b>Консультации · {html.escape(name)}</b>\n\n" + "\n".join(
-            f"• {html.escape(line)}" for line in items
-        )
-        out.append({"teacher_key": t_key, "teacher_name": name, "text": body})
-    return out
 def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
     r = client.get(
         f"{SUPABASE_URL}/rest/v1/groups?select=slug,name,url&order=name.asc",
@@ -174,8 +106,6 @@ def fetch_groups(client: httpx.Client) -> list[dict[str, str]]:
     r.raise_for_status()
     rows = r.json()
     return rows if rows else []
-
-    return sorted(found.values(), key=lambda x: x["name"].lower())
 
 def upsert_rows(client: httpx.Client, table: str, on_conflict: str, rows: list[dict]) -> None:
     if not rows:
@@ -202,6 +132,19 @@ def cleanup_old_cache(client: httpx.Client, cutoff_iso: str, logs_cutoff_iso: st
         params={"created_at": f"lt.{logs_cutoff_iso}"},
     )
     r.raise_for_status()
+
+def delete_stale_teacher_rows(client: httpx.Client, day: date, keep_keys: set[str]) -> None:
+    """Drop teachers who had lessons in an earlier parse of this day but not now."""
+    if not keep_keys:
+        return
+    quoted = ",".join(f'"{k}"' for k in sorted(keep_keys))
+    r = client.delete(
+        f"{SUPABASE_URL}/rest/v1/teacher_schedules",
+        headers=sb_headers({"Prefer": "return=minimal"}),
+        params={"day": f"eq.{day.isoformat()}", "teacher_key": f"not.in.({quoted})"},
+    )
+    r.raise_for_status()
+
 
 def fetch_notified_days(client: httpx.Client) -> set[str]:
     r = client.get(
@@ -263,8 +206,9 @@ def fetch_active_subscribers(client: httpx.Client) -> list[dict]:
 def fetch_broadcast_subscribers(client: httpx.Client) -> list[dict]:
     """Return every registered subscriber for an administrator's manual broadcast.
 
-    Unlike scheduled notifications, manual announcements must not be filtered
-    by the active preference or by whether a group has been selected.
+    Unlike scheduled notifications, manual announcements are not filtered by
+    whether a group has been selected. Users who blocked the bot are skipped
+    (the worker sets active=true again when they unblock it).
     """
     rows: list[dict] = []
     step = 1000
@@ -275,6 +219,7 @@ def fetch_broadcast_subscribers(client: httpx.Client) -> list[dict]:
             headers=sb_headers({"Range": f"{start}-{start + step - 1}"}),
             params={
                 "select": "chat_id",
+                "active": "eq.true",
                 "order": "chat_id.asc",
             },
         )
@@ -444,7 +389,7 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     return result
 
 def split_lesson_lines(lines: list[str]) -> tuple[str, list[str]]:
-    teacher_re = re.compile(r"^[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.[А-ЯЁ]\.?")
+    teacher_re = re.compile(r"^[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.?")
     subj_parts: list[str] = []
     meta_parts: list[str] = []
     in_meta = False
@@ -470,7 +415,7 @@ def split_lesson_lines(lines: list[str]) -> tuple[str, list[str]]:
 
     return subject, groups_meta
 def extract_teacher_rows(day: date, parsed: dict[str, dict]) -> list[dict[str, str]]:
-    teacher_re = re.compile(r"([А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.[А-ЯЁ]\.?)")
+    teacher_re = re.compile(r"([А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.?)")
     by_teacher: dict[str, dict] = {}
 
     for entry in parsed.values():
@@ -482,6 +427,7 @@ def extract_teacher_rows(day: date, parsed: dict[str, dict]) -> list[dict[str, s
                 if not m:
                     continue
                 t_name = re.sub(r"\s+", " ", m.group(1)).strip()
+                t_name = re.sub(r"\.\s+", ".", t_name)
                 if not t_name.endswith("."):
                     t_name += "."
                 t_key = norm_key(t_name)
@@ -524,14 +470,6 @@ def extract_teacher_rows(day: date, parsed: dict[str, dict]) -> list[dict[str, s
         )
     return rows
 
-def format_missing(group_name: str, target: date, label: str = "") -> str:
-    weekday_name = WEEKDAYS[target.weekday()]
-    suffix = "" if not label or label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
-    return (
-        f"<b>{html.escape(group_name)} · {weekday_name}, {target:%d.%m.%Y}{suffix}</b>\n\n"
-        "На выбранную дату расписания пока нет."
-    )
-
 def is_morning_class_hour(item: dict) -> bool:
     t = re.sub(r"\s+", "", item.get("time", ""))
     joined = " ".join(item.get("lines") or []).lower()
@@ -543,9 +481,14 @@ def is_morning_class_hour(item: dict) -> bool:
     )
 
 
+def _diff_key(text: str) -> str:
+    head, sep, rest = text.partition("\n")
+    return head.rstrip(" ·") + sep + rest
+
+
 def format_day(group_name: str, target: date, label: str, entry: dict | None) -> str:
     weekday_name = WEEKDAYS[target.weekday()]
-    suffix = "" if label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
+    suffix = "" if not label or label.lower() == weekday_name.lower() else f" · {html.escape(label)}"
     lines = [f"<b>{html.escape(group_name)}</b> · {weekday_name}, {target:%d.%m.%Y}{suffix}"]
 
     raw_lessons = entry["lessons"] if entry else []
@@ -599,33 +542,50 @@ def format_day(group_name: str, target: date, label: str, entry: dict | None) ->
 
     return "\n".join(lines)
 
-def get_main_keyboard(chat_id: str | int) -> dict:
-    rows = [
-        [{"text": "📅 Расписание"}, {"text": "👨‍🏫 Преподаватель"}],
-        [{"text": "👥 Группа"}, {"text": "🔕 Рассылка"}],
-        [{"text": "❓ Помощь"}, {"text": "💡 Предложка"}],
-    ]
-    if str(chat_id) == str(OWNER_CHAT_ID).strip():
-        rows.append([{"text": "🛠 Админ"}])
-    return {
-        "keyboard": rows,
-        "resize_keyboard": True,
-        "is_persistent": True,
-    }
+DEAD_CHAT_MARKERS = (
+    "bot was blocked",
+    "bot was kicked",
+    "user is deactivated",
+    "chat not found",
+    "group chat was deleted",
+)
+
+
+def _tg_url(method: str) -> str:
+    return "https://" + "api.telegram.org/bot" + BOT_TOKEN + "/" + method
+
 
 def send_one(client: httpx.Client, chat_id: str | int, text: str, reply_markup: dict | None = None) -> None:
-    payload: dict = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "reply_markup": reply_markup or get_main_keyboard(chat_id),
-    }
-    r = client.post(
-        "https://api." + "telegram.org/bot" + BOT_TOKEN + "/sendMessage",
-        json=payload,
-        timeout=20.0,
+    # The reply keyboard is deliberately NOT attached: users already have the
+    # persistent keyboard from the worker, and group chats must not get one.
+    payload: dict = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    r = None
+    for _ in range(4):
+        r = client.post(_tg_url("sendMessage"), json=payload, timeout=20.0)
+        if r.status_code == 429:
+            try:
+                wait = int(r.json().get("parameters", {}).get("retry_after", 2))
+            except Exception:
+                wait = 2
+            time.sleep(min(wait, 30) + 1)
+            continue
+        r.raise_for_status()
+        return
+    assert r is not None
+    r.raise_for_status()
+
+
+def migrate_chat_id(client: httpx.Client, old_id: int, new_id: int) -> None:
+    r = client.patch(
+        f"{SUPABASE_URL}/rest/v1/subscribers",
+        headers=sb_headers({"Prefer": "return=minimal"}),
+        params={"chat_id": f"eq.{old_id}"},
+        json={"chat_id": new_id, "active": True},
     )
     r.raise_for_status()
+
 
 def broadcast_many(client: httpx.Client, messages: list[tuple[int, str, dict | None]]) -> None:
     blocked: list[int] = []
@@ -634,16 +594,35 @@ def broadcast_many(client: httpx.Client, messages: list[tuple[int, str, dict | N
         try:
             send_one(client, chat_id, text, markup)
         except httpx.HTTPStatusError as e:
-            if e.response.status_code == 403:
+            code = e.response.status_code
+            try:
+                body = e.response.json()
+            except Exception:
+                body = {}
+            desc = str(body.get("description", "")).lower()
+            new_id = (body.get("parameters") or {}).get("migrate_to_chat_id")
+            if new_id:
+                # Group was upgraded to a supergroup: follow it to the new id.
+                try:
+                    migrate_chat_id(client, chat_id, new_id)
+                    send_one(client, new_id, text, markup)
+                except Exception as e2:
+                    failed.append(f"<code>{chat_id}</code>: migrate {html.escape(type(e2).__name__)}")
+            elif code == 403 or any(m in desc for m in DEAD_CHAT_MARKERS):
                 blocked.append(chat_id)
             else:
-                failed.append(f"<code>{chat_id}</code>: HTTP {e.response.status_code}")
+                failed.append(f"<code>{chat_id}</code>: HTTP {code}")
         except Exception as e:
             failed.append(f"<code>{chat_id}</code>: {html.escape(type(e).__name__)}")
+        time.sleep(0.05)  # stay far below Telegram's ~30 msg/s limit
 
     deactivate_subscribers(client, blocked)
     if failed:
-        send_one(client, OWNER_CHAT_ID, "Не ушло в:\n" + "\n".join(failed))
+        shown = failed[:20]
+        extra = f"\n… и ещё {len(failed) - 20}" if len(failed) > 20 else ""
+        send_one(client, OWNER_CHAT_ID, "Не ушло в:\n" + "\n".join(shown) + extra)
+
+
 def find_consultations_url(page_html: str) -> str | None:
     base_page = "https://" + "pltt.ru/ru/studentsPtz/schedule/index.php"
     docx_links = []
@@ -672,7 +651,11 @@ def parse_consultations_docx(docx_bytes: bytes) -> list[dict[str, str]]:
         for tr in tbl.findall(".//w:tr", ns):
             cells = []
             for tc in tr.findall(".//w:tc", ns):
-                txt = " ".join(t.text for t in tc.findall(".//w:t", ns) if t.text)
+                paras = [
+                    "".join(t.text or "" for t in p.findall(".//w:t", ns))
+                    for p in tc.findall(".//w:p", ns)
+                ]
+                txt = " ".join(p for p in paras if p.strip())
                 cells.append(re.sub(r"\s+", " ", txt).strip())
             if len(cells) < 2:
                 continue
@@ -696,6 +679,7 @@ def parse_consultations_docx(docx_bytes: bytes) -> list[dict[str, str]]:
                 continue
             if len(rest) >= 3:
                 cab, day_w, tm = rest[0], rest[1], rest[2]
+                tm = re.sub(r"(\d{1,2})\s*[.:]\s*(\d{2})", r"\1:\2", tm)
                 info_line = f"{day_w}, {tm} · каб. {cab}"
             else:
                 info_line = " · ".join(rest)
@@ -723,8 +707,25 @@ def main() -> None:
     else:
         target, label = today, "сегодня"
 
+    # "cache" runs 5 times a day: "no documents" is only logged there, real errors are sent.
+    quiet = MODE == "cache"
+
     with httpx.Client(timeout=30.0, follow_redirects=True) as client:
         try:
+            # Manual announcement: nothing else has to succeed for it to go out.
+            if BROADCAST_TEXT:
+                subs = fetch_broadcast_subscribers(client)
+                if not subs:
+                    return
+                notice = f"<b>Объявление</b>\n\n{html.escape(BROADCAST_TEXT)}"
+                broadcast_many(client, [(s["chat_id"], notice, None) for s in subs])
+                send_one(
+                    client,
+                    OWNER_CHAT_ID,
+                    f"Объявление отправлено через GitHub: <b>{len(subs)}</b> чел.",
+                )
+                return
+
             cleanup_old_cache(
                 client,
                 (today - timedelta(days=7)).isoformat(),
@@ -741,32 +742,45 @@ def main() -> None:
                         upsert_rows(client, "teacher_consultations", "teacher_key", cons_rows)
             except Exception as e:
                 print("Consultations sync skipped:", e)
+
+            problems: list[str] = []
             doc_urls = find_daily_doc_urls(client, today - timedelta(days=1))
+            if not doc_urls:
+                no_docs = (
+                    "На странице расписания не найдено ни одного документа "
+                    "(каникулы или сайт изменил вёрстку)."
+                )
+                print(no_docs)
+                if not quiet:
+                    problems.append(no_docs)
+
             active_days = [d for d in sorted(doc_urls) if d >= today]
             old_texts = fetch_cached_group_texts(client, active_days)
             parsed_by_day: dict[date, dict[str, dict]] = {}
             group_cache_rows: list[dict[str, str]] = []
             teacher_cache_rows: list[dict[str, str]] = []
+            teacher_keys_by_day: dict[date, set[str]] = {}
             changed_days_by_group: dict[str, list[date]] = defaultdict(list)
 
             if doc_urls:
                 with tempfile.TemporaryDirectory() as tmp:
                     workdir = Path(tmp)
                     for day, url in sorted(doc_urls.items()):
-                        raw = fetch_bytes(client, url)
-                        docx_path = doc_bytes_to_docx(raw, url, workdir, day.isoformat())
-                        parsed = parse_doc_tables(docx_path)
-                        if not parsed:
-                            raise RuntimeError(
-                                f"Не удалось распознать таблицы расписания за {day.isoformat()}; "
-                                "старые записи в Supabase не будут перезаписаны пустыми данными."
-                            )
-                        parsed_by_day[day] = parsed
+                        # One broken file must not stop the other days. Old rows of a
+                        # failed day stay in Supabase untouched.
+                        try:
+                            raw = fetch_bytes(client, url)
+                            docx_path = doc_bytes_to_docx(raw, url, workdir, day.isoformat())
+                            parsed = parse_doc_tables(docx_path)
+                            if not parsed:
+                                raise RuntimeError("не удалось распознать таблицы расписания")
+                            parsed_by_day[day] = parsed
+                        except Exception as e:
+                            msg = f"{day:%d.%m.%Y}: {type(e).__name__}: {e}"
+                            print("Day skipped:", msg)
+                            problems.append(msg)
 
-                # Сохраняем КАЖДУЮ дату отдельно. Раньше этот блок находился
-                # вне цикла скачивания файлов и использовал только последнюю
-                # переменную day/parsed — из-за этого в daily_schedules попадал
-                # только последний обработанный день.
+                # Every parsed date is stored separately.
                 for day, parsed in sorted(parsed_by_day.items()):
                     day_iso = day.isoformat()
                     for g in groups:
@@ -774,7 +788,7 @@ def main() -> None:
                         new_text = format_day(g["name"], day, "", parsed.get(g_key))
 
                         prev_text = old_texts.get((day_iso, g_key)) if day >= today else None
-                        if prev_text is not None and prev_text != new_text:
+                        if prev_text is not None and _diff_key(prev_text) != _diff_key(new_text):
                             changed_days_by_group[g_key].append(day)
 
                         group_cache_rows.append(
@@ -785,13 +799,24 @@ def main() -> None:
                             }
                         )
 
-                    teacher_cache_rows.extend(extract_teacher_rows(day, parsed))
+                    t_rows = extract_teacher_rows(day, parsed)
+                    teacher_cache_rows.extend(t_rows)
+                    teacher_keys_by_day[day] = {r["teacher_key"] for r in t_rows}
 
             upsert_rows(client, "daily_schedules", "day,group_key", group_cache_rows)
             upsert_rows(client, "teacher_schedules", "day,teacher_key", teacher_cache_rows)
+            for day, keys in teacher_keys_by_day.items():
+                delete_stale_teacher_rows(client, day, keys)
+
+            if problems:
+                send_one(
+                    client,
+                    OWNER_CHAT_ID,
+                    "⚠️ Проблемы при синхронизации:\n" + "\n".join(html.escape(p) for p in problems[:10]),
+                )
 
             if SYNC_ONLY:
-                days_list = ", ".join(d.strftime("%d.%m") for d in sorted(doc_urls)) or "нет"
+                days_list = ", ".join(d.strftime("%d.%m") for d in sorted(parsed_by_day)) or "нет"
                 send_one(
                     client,
                     OWNER_CHAT_ID,
@@ -819,35 +844,13 @@ def main() -> None:
                     change_messages.append((sub["chat_id"], notice, markup))
                 broadcast_many(client, change_messages)
 
-            if SYNC_ONLY:
-                days_list = ", ".join(d.strftime("%d.%m") for d in sorted(doc_urls)) or "нет"
-                send_one(
-                    client,
-                    OWNER_CHAT_ID,
-                    f"Синхронизация ОК: групп — <b>{len(groups)}</b>, дней в кэше — {days_list}",
-                )
-                return
-
-            subs = fetch_active_subscribers(client)
-            if not subs:
-                return
-
-            if BROADCAST_TEXT:
-                subs = fetch_broadcast_subscribers(client)
-                if not subs:
-                    return
-                notice = f"<b>Объявление</b>\n\n{html.escape(BROADCAST_TEXT)}"
-                broadcast_many(client, [(s["chat_id"], notice, None) for s in subs])
-                send_one(
-                    client,
-                    OWNER_CHAT_ID,
-                    f"Объявление отправлено через GitHub: <b>{len(subs)}</b> чел.",
-                )
-                return
-
             if MODE == "cache":
                 already = fetch_notified_days(client)
-                fresh_days = [d for d in sorted(doc_urls) if d >= today and d.isoformat() not in already]
+                fresh_days = [
+                    d
+                    for d in sorted(parsed_by_day)
+                    if d >= today and d.isoformat() not in already
+                ]
                 if not fresh_days:
                     return
                 days_human = ", ".join(f"{WEEKDAYS[d.weekday()]} ({d:%d.%m})" for d in fresh_days)
@@ -860,6 +863,12 @@ def main() -> None:
             if target.weekday() >= 5:
                 return
 
+            # No document for the target day (holiday, not published yet):
+            # stay silent instead of messaging every subscriber.
+            if target not in parsed_by_day:
+                print(f"No schedule for {target.isoformat()}, daily message skipped")
+                return
+
             groups_by_slug = {g["slug"]: g for g in groups}
             by_group: dict[str, list[int]] = defaultdict(list)
             for sub in subs:
@@ -870,20 +879,20 @@ def main() -> None:
                 group = groups_by_slug.get(slug)
                 if not group:
                     continue
-                if target not in parsed_by_day:
-                    text = format_missing(group["name"], target, label)
-                else:
-                    entry = parsed_by_day[target].get(norm_key(group["name"]))
-                    text = format_day(group["name"], target, label, entry)
+                entry = parsed_by_day[target].get(norm_key(group["name"]))
+                text = format_day(group["name"], target, label, entry)
                 for chat_id in chat_ids:
                     messages.append((chat_id, text, None))
 
             broadcast_many(client, messages)
-            if target in parsed_by_day:
-                upsert_rows(client, "notified_days", "day", [{"day": target.isoformat()}])
+            upsert_rows(client, "notified_days", "day", [{"day": target.isoformat()}])
         except Exception as e:
-            send_one(client, OWNER_CHAT_ID, f"Ошибка PLTT: {html.escape(type(e).__name__)}: {html.escape(str(e))}")
+            try:
+                send_one(client, OWNER_CHAT_ID, f"Ошибка PLTT: {html.escape(type(e).__name__)}: {html.escape(str(e))}")
+            except Exception:
+                pass
             raise
+
 
 if __name__ == "__main__":
     main()
