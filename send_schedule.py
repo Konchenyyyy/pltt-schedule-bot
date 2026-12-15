@@ -315,104 +315,73 @@ def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path, tag: str) -> Pat
     return workdir / f"schedule_{tag}.docx"
 
 def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
+    """Parse schedule tables by their logical grid-column positions.
+
+    Word tables can contain horizontally merged cells. Measuring every cell's
+    tcW and adding it once per expanded grid slot shifts later columns and
+    assigns lessons to the wrong groups. python-docx already expands merged
+    cells in row.cells, so use the header's grid index to locate each lesson.
+    """
     doc = Document(str(docx_path))
     result: dict[str, dict] = {}
-    w_ns = "{http://" + "schemas.openxmlformats.org/wordprocessingml/2006/main}"
-
-    def cell_width(tc) -> int:
-        tcPr = tc.find(f"{w_ns}tcPr")
-        if tcPr is not None:
-            tcW = tcPr.find(f"{w_ns}tcW")
-            if tcW is not None:
-                val = tcW.get(f"{w_ns}w")
-                if val and val.isdigit():
-                    return int(val)
-        return 1000
-
-    def row_spans(table_row):
-        raw = []
-        x = 0
-        seen = set()
-        for c in table_row.cells:
-            w = cell_width(c._tc)
-            if c._tc not in seen:
-                seen.add(c._tc)
-                raw.append((x, x + w, c))
-            x += w
-        offset = 100000 - x
-        return [(x0 + offset, x1 + offset, c) for x0, x1, c in raw]
+    w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
     all_tables = [Table(tbl, doc) for tbl in doc.element.body.iter(f"{w_ns}tbl")]
-    # Word may expose a vertically merged cell in several consecutive rows.
-    # Remember which source cell has already been assigned to each group so
-    # the same lesson is not duplicated into every pair covered by the merge.
-    assigned_cells: set[tuple[str, object]] = set()
     for table in all_tables:
-        rows_spans = [row_spans(r) for r in table.rows]
-        if len(rows_spans) < 2:
+        if len(table.rows) < 2:
+            continue
+        header_cells = table.rows[0].cells
+        group_columns: list[tuple[int, list[tuple[str, str]]]] = []
+
+        for col_idx, cell in enumerate(header_cells):
+            header_text = " ".join(cell.text.split())
+            if not re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", header_text):
+                continue
+            keys_for_col: list[tuple[str, str]] = []
+            main_key = norm_key(header_text)
+            if main_key:
+                keys_for_col.append((main_key, header_text))
+            prefix_match = re.match(r"^\s*([А-ЯЁA-Z]{1,4})", header_text, re.I)
+            if prefix_match:
+                prefix = prefix_match.group(1)
+                for part in re.split(r"[,/\s]+", header_text):
+                    cleaned = part.strip("-–—")
+                    if not cleaned or cleaned.lower() == prefix.lower():
+                        continue
+                    if not re.match(r"^[А-ЯЁA-Z]{1,4}", cleaned, re.I):
+                        cleaned = f"{prefix}-{cleaned}"
+                    key = norm_key(cleaned)
+                    if key and not any(existing == key for existing, _ in keys_for_col):
+                        keys_for_col.append((key, cleaned))
+            if keys_for_col:
+                group_columns.append((col_idx, keys_for_col))
+                for key, name in keys_for_col:
+                    result.setdefault(key, {"group_name": name, "meeting": "", "lessons": []})
+
+        if not group_columns:
             continue
 
-        col_info: list[tuple[int, int, list[tuple[str, str]]]] = []
-
-        for r_spans in rows_spans:
-            texts = [" ".join(c.text.split()) for _, _, c in r_spans]
-            matches = sum(1 for c in texts if re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", c))
-            if matches >= 2:
-                col_info = []
-                for x0, x1, cell in r_spans:
-                    cell_text = " ".join(cell.text.split())
-                    if not cell_text or not re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", cell_text):
-                        continue
-                    keys_for_col: list[tuple[str, str]] = []
-                    main_k = norm_key(cell_text)
-                    if main_k:
-                        keys_for_col.append((main_k, cell_text))
-                    m_pref = re.match(r"^\s*([А-ЯЁA-Z]{1,4})", cell_text, re.I)
-                    if m_pref:
-                        pref = m_pref.group(1)
-                        for part in re.split(r"[,/\s]+", cell_text):
-                            part_clean = part.strip("-–—")
-                            if not part_clean or part_clean.lower() == pref.lower():
-                                continue
-                            if not re.match(r"^[А-ЯЁA-Z]{1,4}", part_clean, re.I):
-                                part_clean = f"{pref}-{part_clean}"
-                            pk = norm_key(part_clean)
-                            if pk and not any(x[0] == pk for x in keys_for_col):
-                                keys_for_col.append((pk, part_clean))
-                    if keys_for_col:
-                        col_info.append((x0, x1, keys_for_col))
-                        for k_item, k_name in keys_for_col:
-                            result.setdefault(k_item, {"group_name": k_name, "meeting": "", "lessons": []})
+        # Track only actual repeated source cells (Word vertical-merge
+        # continuations), separately for each group. Do not deduplicate equal
+        # lesson text: different pairs may legitimately have the same subject.
+        assigned_cells: set[tuple[str, object]] = set()
+        for row in table.rows[1:]:
+            cells = row.cells
+            if len(cells) < 2:
                 continue
-
-            if not col_info or len(r_spans) < 2:
-                continue
-
-            slot_raw = ""
-            for _, _, c in r_spans[:3]:
-                txt = " ".join(c.text.split())
-                if re.search(r"\d{1,2}[:.]\d{2}", txt):
-                    slot_raw = txt
-                    break
+            slot_raw = " ".join(cells[1].text.split())
             times = re.findall(r"\d{1,2}[:.]\d{2}", slot_raw)
             time_str = f"{times[0].replace('.', ':')}-{times[1].replace('.', ':')}" if len(times) >= 2 else ""
 
-            def find_cell_by_x(hx0: int, hx1: int):
-                mid = (hx0 + hx1) // 2
-                for cx0, cx1, cell in r_spans:
-                    if cx0 <= mid <= cx1:
-                        return cell
-                return None
-
+            # Meeting / flag-raising row, if present.
             if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
-                for hx0, hx1, keys_for_col in col_info:
-                    cell = find_cell_by_x(hx0, hx1)
-                    if cell is None:
+                for col_idx, keys_for_col in group_columns:
+                    if col_idx >= len(cells):
                         continue
-                    cell_text = " ".join(cell.text.split())
-                    if cell_text and "подъём флага" not in cell_text.lower() and "классный час" not in cell_text.lower():
+                    text = " ".join(cells[col_idx].text.split())
+                    if text and "подъём флага" not in text.lower() and "классный час" not in text.lower():
                         for key, _ in keys_for_col:
-                            result[key]["meeting"] = cell_text
+                            result[key]["meeting"] = text
                 continue
 
             num_match = re.match(r"^\s*([1-8])\b", slot_raw)
@@ -431,21 +400,18 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             else:
                 continue
 
-            for hx0, hx1, keys_for_col in col_info:
-                cell = find_cell_by_x(hx0, hx1)
-                if cell is None:
+            for col_idx, keys_for_col in group_columns:
+                if col_idx >= len(cells):
                     continue
-                lines = [" ".join(p.text.split()) for p in cell.paragraphs if p.text.strip()]
+                cell = cells[col_idx]
+                lines = [" ".join(paragraph.text.split()) for paragraph in cell.paragraphs if paragraph.text.strip()]
                 if not lines:
                     continue
                 for key, _ in keys_for_col:
                     cell_key = (key, cell._tc)
                     if cell_key in assigned_cells:
                         continue
-                    lessons = result[key]["lessons"]
-                    if lessons and lessons[-1]["lesson"] == lesson_num:
-                        continue
-                    lessons.append({"lesson": lesson_num, "time": time_str, "lines": lines})
+                    result[key]["lessons"].append({"lesson": lesson_num, "time": time_str, "lines": lines})
                     assigned_cells.add(cell_key)
 
     return result
