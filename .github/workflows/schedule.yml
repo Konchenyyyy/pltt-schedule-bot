@@ -7,8 +7,9 @@ on:
     inputs:
       mode:
         type: choice
-        default: tomorrow
+        default: cache
         options:
+          - cache
           - today
           - tomorrow
           - monday
