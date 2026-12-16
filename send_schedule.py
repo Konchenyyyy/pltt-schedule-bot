@@ -286,6 +286,10 @@ def doc_bytes_to_docx(data: bytes, src_url: str, workdir: Path, tag: str) -> Pat
     )
     return workdir / f"schedule_{tag}.docx"
 
+DASHES = "-\u2010\u2011\u2012\u2013\u2014\u2015\u2212"
+PARSE_NOTES: list[str] = []
+
+
 def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     """Parse schedule tables by their logical grid-column positions.
 
@@ -294,6 +298,8 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
     assigns lessons to the wrong groups. python-docx already expands merged
     cells in row.cells, so use the header's grid index to locate each lesson.
     """
+    PARSE_NOTES.clear()
+    seen_header_keys: set[str] = set()
     doc = Document(str(docx_path))
     result: dict[str, dict] = {}
     w_ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -307,8 +313,19 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
 
         for col_idx, cell in enumerate(header_cells):
             header_text = " ".join(cell.text.split())
-            if not re.search(r"^[А-ЯЁA-Z]{1,4}\s*[-–—]?\s*\d", header_text):
+            # "М--10" (typo in the document) -> "М-10"
+            header_text = re.sub(f"[{DASHES}]{{2,}}", "-", header_text)
+            if not re.search(f"^[А-ЯЁA-Z]{{1,4}}\\s*[{DASHES}]*\\s*\\d", header_text):
                 continue
+            # The same header twice in one document: the second column is the
+            # evening group ("ПБ-49" + "ПБ-49в"), the "в" was forgotten.
+            base_key = norm_key(header_text)
+            if base_key in seen_header_keys and not base_key.endswith("в") and (base_key + "в") not in seen_header_keys:
+                PARSE_NOTES.append(
+                    f"Заголовок «{header_text}» встречается дважды: второй столбец принят за «{header_text}в»."
+                )
+                header_text += "в"
+            seen_header_keys.add(norm_key(header_text))
             keys_for_col: list[tuple[str, str]] = []
             main_key = norm_key(header_text)
             if main_key:
@@ -469,6 +486,35 @@ def extract_teacher_rows(day: date, parsed: dict[str, dict]) -> list[dict[str, s
             }
         )
     return rows
+
+def check_day_quality(parsed: dict[str, dict], group_keys: dict[str, str], notes: list[str]) -> list[str]:
+    """Things that usually mean the document was read wrongly or contains a typo."""
+    issues = [f"ℹ️ {html.escape(n)}" for n in notes]
+
+    unknown = sorted({e.get("group_name", k) for k, e in parsed.items() if k not in group_keys})
+    if unknown:
+        issues.append("❓ В документе есть группы, которых нет в боте: " + ", ".join(html.escape(x) for x in unknown))
+    missing = sorted(name for k, name in group_keys.items() if k not in parsed)
+    if missing:
+        issues.append("❓ В документе не найдены группы бота: " + ", ".join(html.escape(x) for x in missing))
+
+    dups: list[str] = []
+    many: list[str] = []
+    for k, entry in parsed.items():
+        if k not in group_keys:
+            continue
+        lessons = entry.get("lessons", [])
+        sigs = [(it["lesson"], tuple(it["lines"])) for it in lessons]
+        if len(sigs) != len(set(sigs)):
+            dups.append(group_keys[k])
+        if len(lessons) > 6:
+            many.append(f"{group_keys[k]} ({len(lessons)})")
+    if dups:
+        issues.append("⚠️ Возможно, пары продублированы: " + ", ".join(html.escape(x) for x in sorted(dups)))
+    if many:
+        issues.append("⚠️ Подозрительно много пар: " + ", ".join(html.escape(x) for x in sorted(many)))
+    return issues
+
 
 def is_morning_class_hour(item: dict) -> bool:
     t = re.sub(r"\s+", "", item.get("time", ""))
@@ -916,6 +962,7 @@ def main() -> None:
             active_days = [d for d in sorted(doc_urls) if d >= today]
             old_texts = fetch_cached_group_texts(client, active_days)
             parsed_by_day: dict[date, dict[str, dict]] = {}
+            notes_by_day: dict[date, list[str]] = {}
             group_cache_rows: list[dict[str, str]] = []
             teacher_cache_rows: list[dict[str, str]] = []
             teacher_keys_by_day: dict[date, set[str]] = {}
@@ -932,6 +979,7 @@ def main() -> None:
                             raw = fetch_bytes(client, url)
                             docx_path = doc_bytes_to_docx(raw, url, workdir, day.isoformat())
                             parsed = parse_doc_tables(docx_path)
+                            notes_by_day[day] = list(PARSE_NOTES)
                             if not parsed:
                                 raise RuntimeError("не удалось распознать таблицы расписания")
                             parsed_by_day[day] = parsed
@@ -971,6 +1019,23 @@ def main() -> None:
 
             if changed_days_by_group:
                 notify_owner_changes(client, groups, changed_days_by_group, SYNC_ONLY)
+
+            # Self-check: tell the owner about typos / misread columns (once per new or changed day).
+            try:
+                already_seen = fetch_notified_days(client) if MODE == "cache" else set()
+                changed_days = {d for items in changed_days_by_group.values() for d, _, _ in items}
+                group_keys = {norm_key(g["name"]): g["name"] for g in groups}
+                quality_msgs: list[str] = []
+                for day, parsed in sorted(parsed_by_day.items()):
+                    if MODE == "cache" and day.isoformat() in already_seen and day not in changed_days:
+                        continue
+                    issues = check_day_quality(parsed, group_keys, notes_by_day.get(day, []))
+                    if issues:
+                        quality_msgs.append(f"<b>{day:%d.%m.%Y}</b>\n" + "\n".join(issues))
+                for msg in pack_messages(quality_msgs):
+                    send_one(client, OWNER_CHAT_ID, "🔎 <b>Проверка расписания</b>\n\n" + msg)
+            except Exception as e:
+                print("Quality check failed:", e)
 
             if problems:
                 send_one(
