@@ -562,6 +562,66 @@ def format_change(group_name: str, day: date, old_text: str, new_text: str) -> s
     return head + "\n\n" + "\n".join(lines)
 
 
+def format_change_for_owner(group_name: str, day: date, old_text: str, new_text: str) -> str:
+    """Same as format_change, but without the "show the new day" shortcut:
+    when the difference cannot be described line by line, show both versions."""
+    lines = diff_lessons(old_text, new_text)
+    head = (
+        f"<b>{html.escape(group_name)}</b> · "
+        f"{WEEKDAYS_SHORT[day.weekday()]} {day:%d.%m}"
+    )
+    if lines:
+        return head + "\n" + "\n".join(lines)
+    return f"{head}\n<i>Было:</i>\n{old_text}\n\n<i>Стало:</i>\n{new_text}"
+
+
+def notify_owner_changes(
+    client: httpx.Client,
+    groups: list[dict],
+    changed: dict[str, list[tuple[date, str, str]]],
+    sync_only: bool,
+) -> None:
+    """Tell the owner which groups changed and how, so a wrong timetable can be spotted."""
+    try:
+        name_by_key = {norm_key(g["name"]): g["name"] for g in groups}
+        items: list[tuple[str, date, str, str]] = []
+        for g_key, entries in changed.items():
+            name = name_by_key.get(g_key, g_key)
+            for day, old, new in entries:
+                items.append((name, day, old, new))
+        if not items:
+            return
+        items.sort(key=lambda x: (x[1], x[0]))
+
+        group_names = sorted({name for name, *_ in items})
+        listing = "\n".join(
+            f"• {html.escape(name)}: "
+            + ", ".join(
+                f"{WEEKDAYS_SHORT[d.weekday()]} {d:%d.%m}"
+                for n, d, *_ in items
+                if n == name
+            )
+            for name in group_names[:40]
+        )
+        if len(group_names) > 40:
+            listing += f"\n… и ещё {len(group_names) - 40}"
+        summary = f"🛠 <b>Изменилось расписание: групп — {len(group_names)}</b>\n\n{listing}"
+        if sync_only:
+            summary += "\n\n<i>Ручная синхронизация: студентам ничего не отправлено.</i>"
+        send_one(client, OWNER_CHAT_ID, summary)
+
+        details = pack_messages(
+            [format_change_for_owner(name, d, old, new) for name, d, old, new in items]
+        )
+        for msg in details[:8]:
+            send_one(client, OWNER_CHAT_ID, msg)
+            time.sleep(0.05)
+        if len(details) > 8:
+            send_one(client, OWNER_CHAT_ID, f"… и ещё {len(details) - 8} сообщ. с изменениями (слишком много, не показываю).")
+    except Exception as e:  # a failed report must never block the notifications
+        print("Owner change report failed:", e)
+
+
 def pack_messages(sections: list[str], limit: int = 3800) -> list[str]:
     """Glue sections into as few Telegram messages as possible."""
     out: list[str] = []
@@ -908,6 +968,9 @@ def main() -> None:
             upsert_rows(client, "teacher_schedules", "day,teacher_key", teacher_cache_rows)
             for day, keys in teacher_keys_by_day.items():
                 delete_stale_teacher_rows(client, day, keys)
+
+            if changed_days_by_group:
+                notify_owner_changes(client, groups, changed_days_by_group, SYNC_ONLY)
 
             if problems:
                 send_one(
