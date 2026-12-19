@@ -359,8 +359,8 @@ def parse_doc_tables(docx_path: Path) -> dict[str, dict]:
             if len(cells) < 2:
                 continue
             slot_raw = " ".join(cells[1].text.split())
-            times = re.findall(r"\d{1,2}[:.]\d{2}", slot_raw)
-            time_str = f"{times[0].replace('.', ':')}-{times[1].replace('.', ':')}" if len(times) >= 2 else ""
+            times = [t.replace(".", ":").zfill(5) for t in re.findall(r"\d{1,2}[:.]\d{2}", slot_raw)]
+            time_str = f"{times[0]}-{times[1]}" if len(times) >= 2 else ""
 
             # Meeting / flag-raising row, if present.
             if time_str.startswith("09:00") and ("09:25" in time_str or "09:30" in time_str):
