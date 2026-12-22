@@ -761,8 +761,9 @@ def _tg_url(method: str) -> str:
 
 
 def send_one(client: httpx.Client, chat_id: str | int, text: str, reply_markup: dict | None = None) -> None:
-    # The reply keyboard is deliberately NOT attached: users already have the
-    # persistent keyboard from the worker, and group chats must not get one.
+    # Inline buttons are handled by the worker. A reply_markup is attached only when
+    # the caller passes one (the manual broadcast uses remove_keyboard to drop the
+    # old bottom panel from users who still see it).
     payload: dict = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     if reply_markup:
         payload["reply_markup"] = reply_markup
@@ -923,7 +924,7 @@ def main() -> None:
                 if not subs:
                     return
                 notice = f"<b>Объявление</b>\n\n{html.escape(BROADCAST_TEXT)}"
-                broadcast_many(client, [(s["chat_id"], notice, None) for s in subs])
+                broadcast_many(client, [(s["chat_id"], notice, {"remove_keyboard": True}) for s in subs])
                 send_one(
                     client,
                     OWNER_CHAT_ID,
