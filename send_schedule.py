@@ -431,6 +431,85 @@ def split_lesson_lines(lines: list[str]) -> tuple[str, list[str]]:
             groups_meta[-1] = f"{groups_meta[-1]} {line}"
 
     return subject, groups_meta
+
+
+# ---- Несколько событий в одной ячейке и «комиссия» на экзамене -------------------------
+_TEACHER_START_RE = re.compile(r"^[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.?")
+_TEACHER_ONLY_RE = re.compile(r"[А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.?\s*")
+_TEACHER_FIND_RE = re.compile(r"([А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.?)")
+# Начало нового события в той же ячейке (после строки с преподавателем).
+_EVENT_START_WORDS = (
+    "дз",
+    "консультац",
+    "экзамен",
+    "зачет",
+    "зачёт",
+    "дифференц",
+    "практик",
+    "учебная практика",
+    "производственная практика",
+)
+
+
+def _split_event_segments(lines: list[str]) -> list[list[str]]:
+    """Cell with 'subject, teacher, DZ, subject, teacher' holds two events.
+    Split only when it is clear: after a teacher line comes a line that starts like a new
+    event (ДЗ / консультация / экзамен / практика ...) AND another teacher line follows it.
+    Everything else stays one event exactly as before."""
+    segments: list[list[str]] = []
+    cur: list[str] = []
+    seen_teacher = False
+    for i, line in enumerate(lines):
+        is_teacher = bool(_TEACHER_START_RE.search(line))
+        low = line.strip().lower()
+        if (
+            seen_teacher
+            and not is_teacher
+            and low.startswith(_EVENT_START_WORDS)
+            and any(_TEACHER_START_RE.search(x) for x in lines[i + 1 :])
+        ):
+            segments.append(cur)
+            cur = []
+            seen_teacher = False
+        cur.append(line)
+        if is_teacher:
+            seen_teacher = True
+    if cur or not segments:
+        segments.append(cur)
+    return segments
+
+
+def _joint_exam(subject: str, groups_meta: list[str]) -> dict | None:
+    """Exam with two examiners and ONE room ('Николаева О.Ю.' + 'Большакова Ю.М. 702') is a
+    commission, not two subgroups. Only for exams; subgroups of ordinary lessons have a room each."""
+    low = subject.lower()
+    if "экзамен" not in low or "консультац" in low or len(groups_meta) < 2:
+        return None
+    *first, last = groups_meta
+    if not all(_TEACHER_ONLY_RE.fullmatch(g.strip()) for g in first):
+        return None
+    m = _TEACHER_FIND_RE.search(last)
+    if not m or not _TEACHER_START_RE.search(last):
+        return None
+    room = last.replace(m.group(1), "").strip(" ,.-")
+    if not room:
+        return None
+    names = [g.strip() for g in first] + [re.sub(r"\s+", " ", m.group(1)).strip()]
+    return {"line": ", ".join(names) + f" {room}", "room": room}
+
+
+def lesson_events(lines: list[str]) -> list[dict]:
+    events = []
+    for seg in _split_event_segments(lines):
+        subject, groups_meta = split_lesson_lines(seg)
+        events.append({"subject": subject, "meta": groups_meta, "joint": _joint_exam(subject, groups_meta)})
+    return events
+
+
+def _is_no_lesson(item: dict) -> bool:
+    return " ".join(item.get("lines") or []).strip().lower().rstrip(".") == "нет пары"
+
+
 def extract_teacher_rows(day: date, parsed: dict[str, dict]) -> list[dict[str, str]]:
     teacher_re = re.compile(r"([А-ЯЁ][а-яё-]+\s+[А-ЯЁ]\.\s?[А-ЯЁ]\.?)")
     by_teacher: dict[str, dict] = {}
@@ -438,27 +517,29 @@ def extract_teacher_rows(day: date, parsed: dict[str, dict]) -> list[dict[str, s
     for entry in parsed.values():
         g_name = entry.get("group_name", "")
         for item in entry.get("lessons", []):
-            subject, groups_meta = split_lesson_lines(item["lines"])
-            for gm in groups_meta:
-                m = teacher_re.search(gm)
-                if not m:
-                    continue
-                t_name = re.sub(r"\s+", " ", m.group(1)).strip()
-                t_name = re.sub(r"\.\s+", ".", t_name)
-                if not t_name.endswith("."):
-                    t_name += "."
-                t_key = norm_key(t_name)
-                room = gm.replace(m.group(1), "").strip(" ,.-")
-                bucket = by_teacher.setdefault(t_key, {"name": t_name, "slots": []})
-                bucket["slots"].append(
-                    {
-                        "lesson": item["lesson"],
-                        "time": item["time"],
-                        "subject": subject,
-                        "group": g_name,
-                        "room": room,
-                    }
-                )
+            for ev in lesson_events(item["lines"]):
+                subject = ev["subject"]
+                joint_room = ev["joint"]["room"] if ev["joint"] else None
+                for gm in ev["meta"]:
+                    m = teacher_re.search(gm)
+                    if not m:
+                        continue
+                    t_name = re.sub(r"\s+", " ", m.group(1)).strip()
+                    t_name = re.sub(r"\.\s+", ".", t_name)
+                    if not t_name.endswith("."):
+                        t_name += "."
+                    t_key = norm_key(t_name)
+                    room = joint_room if joint_room is not None else gm.replace(m.group(1), "").strip(" ,.-")
+                    bucket = by_teacher.setdefault(t_key, {"name": t_name, "slots": []})
+                    bucket["slots"].append(
+                        {
+                            "lesson": item["lesson"],
+                            "time": item["time"],
+                            "subject": subject,
+                            "group": g_name,
+                            "room": room,
+                        }
+                    )
 
     rows: list[dict[str, str]] = []
     weekday_name = WEEKDAYS[day.weekday()]
@@ -707,7 +788,7 @@ def format_day(group_name: str, target: date, label: str, entry: dict | None) ->
         else:
             lessons.append(item)
 
-    lines.append(f"Пар: <b>{len(lessons)}</b>")
+    lines.append(f"Пар: <b>{sum(1 for it in lessons if not _is_no_lesson(it))}</b>")
 
     if target.weekday() == 0:
         if class_hour_item is not None:
@@ -733,16 +814,18 @@ def format_day(group_name: str, target: date, label: str, entry: dict | None) ->
         num = int(item["lesson"]) if item["lesson"].isdigit() else None
         icon = KEYCAP.get(num, f"#{html.escape(item['lesson'])}")
         time_part = f" <b>{html.escape(item['time'])}</b>" if item["time"] else ""
-        subject, groups_meta = split_lesson_lines(item["lines"])
-
         block = [f"\n{icon}{time_part}"]
-        if subject:
-            block.append(f"<b>{html.escape(subject)}</b>")
-        if len(groups_meta) >= 2:
-            for idx, gm in enumerate(groups_meta, 1):
-                block.append(f"{idx} группа: {html.escape(gm)}")
-        elif len(groups_meta) == 1:
-            block.append(html.escape(groups_meta[0]))
+        for ev in lesson_events(item["lines"]):
+            subject, groups_meta = ev["subject"], ev["meta"]
+            if subject:
+                block.append(f"<b>{html.escape(subject)}</b>")
+            if ev["joint"]:
+                block.append(html.escape(ev["joint"]["line"]))
+            elif len(groups_meta) >= 2:
+                for idx, gm in enumerate(groups_meta, 1):
+                    block.append(f"{idx} группа: {html.escape(gm)}")
+            elif len(groups_meta) == 1:
+                block.append(html.escape(groups_meta[0]))
         lines.append("\n".join(block))
 
     return "\n".join(lines)
